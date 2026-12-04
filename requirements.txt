@@ -22,6 +22,7 @@ phonenumbers==8.13.50
 redis==5.2.1
 celery[redis]==5.4.0
 flower==2.0.1
+packaging>=24.0
 
 # CV Parsing, Fuzzy Matching & S3 Storage
 pypdf>=5.0.0
