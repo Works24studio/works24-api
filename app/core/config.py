@@ -12,9 +12,10 @@ class Settings(BaseSettings):
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 30
     REFRESH_TOKEN_EXPIRE_DAYS: int = 7
 
-    CANDIDATE_PORTAL_URL: str = "http://localhost:3000"
-    EMPLOYER_PORTAL_URL: str = "http://localhost:3001"
-    ADMIN_PORTAL_URL: str = "http://localhost:3002"
+    CANDIDATE_PORTAL_URL: str = "https://works24-frontend.vercel.app"
+    EMPLOYER_PORTAL_URL: str = "https://works24-frontend.vercel.app"
+    ADMIN_PORTAL_URL: str = "https://works24-frontend.vercel.app"
+    EXTRA_CORS_ORIGINS: str = "http://localhost:3000,https://works24.in,https://www.works24.in"
 
     DATABASE_URL: str
     SYNC_DATABASE_URL: str
@@ -41,13 +42,41 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: str | None = None
 
+    @field_validator(
+        "CANDIDATE_PORTAL_URL",
+        "EMPLOYER_PORTAL_URL",
+        "ADMIN_PORTAL_URL",
+        mode="before",
+    )
+    @classmethod
+    def strip_trailing_slash(cls, v: str) -> str:
+        if isinstance(v, str):
+            return v.strip().strip('"').strip("'").rstrip("/")
+        return v
+
+    @property
+    def cors_origins_list(self) -> list[str]:
+        raw = [
+            self.CANDIDATE_PORTAL_URL,
+            self.EMPLOYER_PORTAL_URL,
+            self.ADMIN_PORTAL_URL,
+            *(o.strip().rstrip("/") for o in self.EXTRA_CORS_ORIGINS.split(",") if o.strip()),
+        ]
+        # Deduplicate while preserving order
+        seen: set[str] = set()
+        origins: list[str] = []
+        for origin in raw:
+            if origin and origin not in seen:
+                seen.add(origin)
+                origins.append(origin)
+        return origins
+
     @field_validator("REDIS_URL", "CELERY_BROKER_URL", "CELERY_RESULT_BACKEND", mode="before")
     @classmethod
     def sanitize_redis_urls(cls, v: str) -> str:
         if not isinstance(v, str):
             return v
         cleaned = v.strip().strip('"').strip("'")
-        # Strip accidental prefix if someone pasted "REDIS_URL=rediss://..." or "redis-cli --tls -u rediss://..."
         if "rediss://" in cleaned:
             cleaned = "rediss://" + cleaned.split("rediss://", 1)[1]
         elif "redis://" in cleaned:

@@ -13,6 +13,7 @@ from app.platform.router import platform_router
 from app.shared.rbac.seeder import seed_initial_super_admin
 from app.public.jobs_router import router as public_jobs_router
 
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with AsyncSessionLocal() as db:
@@ -37,13 +38,11 @@ app.add_middleware(
     auth_rpm=20,
 )
 
+# Outermost middleware so preflight OPTIONS and error responses always receive CORS headers
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        settings.CANDIDATE_PORTAL_URL,
-        settings.EMPLOYER_PORTAL_URL,
-        settings.ADMIN_PORTAL_URL,
-    ],
+    allow_origins=settings.cors_origins_list,
+    allow_origin_regex=r"^https://works24-frontend(-[a-z0-9-]+)?\.vercel\.app$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],

@@ -48,6 +48,10 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
         return "global", self.global_rpm
 
     async def dispatch(self, request: Request, call_next) -> Response:
+        # Always let CORS preflight OPTIONS pass straight through without rate-limiting
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         client_ip = _get_client_ip(request)
         path = request.url.path
@@ -55,17 +59,20 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
         # 1. Enforce max body size on non-multipart (JSON) requests
         content_type = request.headers.get("content-type", "")
         content_length = request.headers.get("content-length")
-        if (
-            content_length
-            and "multipart/form-data" not in content_type
-            and int(content_length) > self.max_json_body_bytes
-        ):
-            return JSONResponse(
-                status_code=413,
-                content={"detail": "Request payload too large.", "code": "PAYLOAD_TOO_LARGE"},
-            )
+        if content_length and "multipart/form-data" not in content_type:
+            try:
+                if int(content_length) > self.max_json_body_bytes:
+                    return JSONResponse(
+                        status_code=413,
+                        content={
+                            "detail": "Request payload too large.",
+                            "code": "PAYLOAD_TOO_LARGE",
+                        },
+                    )
+            except ValueError:
+                pass
 
-        # 2. Redis IP-based sliding window rate limiting (fail-open if Redis is temporarily unavailable)
+        # 2. Redis IP-based sliding window rate limiting (fail-open if Redis is unavailable)
         bucket, limit = self._classify_route(path, request.method)
         window = int(time.time() // 60)
         redis_key = f"rl:ip:{bucket}:{client_ip}:{window}"
@@ -97,6 +104,8 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
         response.headers["Permissions-Policy"] = "geolocation=(), microphone=(), camera=()"
         response.headers["Cache-Control"] = "no-store"
         if request.url.scheme == "https":
-            response.headers["Strict-Transport-Security"] = "max-age=63072000; includeSubDomains; preload"
+            response.headers["Strict-Transport-Security"] = (
+                "max-age=63072000; includeSubDomains; preload"
+            )
 
         return response
