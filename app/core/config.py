@@ -32,8 +32,10 @@ class Settings(BaseSettings):
     CLOUDINARY_API_KEY: str
     CLOUDINARY_API_SECRET: str
     CLOUDINARY_CV_FOLDER: str = "works24/resumes"
+    CLOUDINARY_LOGO_FOLDER: str = "works24/company-logos"
 
     MAX_CV_FILE_SIZE_BYTES: int = 5 * 1024 * 1024  # 5 MB
+    MAX_LOGO_FILE_SIZE_BYTES: int = 2 * 1024 * 1024  # 2 MB
     OTP_EXPIRE_SECONDS: int = 600  # 10 minutes
     OTP_RESEND_COOLDOWN_SECONDS: int = 60
 
