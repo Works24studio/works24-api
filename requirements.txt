@@ -19,7 +19,7 @@ bcrypt==4.2.1
 phonenumbers==8.13.50
 
 # Redis & Celery Workers
-redis==6.1.0
+redis==5.2.1
 celery[redis]==5.4.0
 flower==2.0.1
 
