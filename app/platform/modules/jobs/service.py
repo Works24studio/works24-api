@@ -1,0 +1,480 @@
+from datetime import date, datetime, timezone
+import re
+from uuid import UUID, uuid4
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.audit import log_audit_event
+from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.platform.modules.candidate.repository import CandidateRepository
+from app.platform.modules.jobs.constants import (
+    DEPARTMENTS,
+    EXPERIENCE_RANGES,
+    JOB_EMPLOYMENT_TYPES,
+    MAX_NOTICE_PERIODS,
+    WORK_SHIFT_OPTIONS,
+    WORKFORCE_TRACKS,
+    WORKING_DAYS_OPTIONS,
+    WORKPLACE_TYPES,
+)
+from app.platform.modules.jobs.matching_engine import compute_skill_gap, score_job_for_candidate
+from app.platform.modules.jobs.repository import JobRepository
+from app.platform.modules.jobs.schemas import (
+    ClientCompanyCreateRequest,
+    JobAlertPreferenceRequest,
+    JobDraftRequest,
+    JobLifecycleStatusRequest,
+    JobPublishRequest,
+)
+from app.shared.intelligence.normalizers import normalize_skill_tag
+from app.shared.models.company import Company
+from app.shared.models.job import AgencyClientCompany, CandidateJobAlertPreference, Job
+from app.shared.models.user import User
+
+
+def _build_unique_slug(title: str) -> str:
+    clean = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or "job"
+    return f"{clean[:80]}-{uuid4().hex[:8]}"
+
+
+def _normalize_skills_list(raw_skills: list[str]) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for s in raw_skills:
+        canon = normalize_skill_tag(s)
+        if canon and canon.lower() not in seen:
+            seen.add(canon.lower())
+            result.append(canon)
+    return result
+
+
+class JobService:
+    @staticmethod
+    def get_form_options() -> dict:
+        return {
+            "departments": DEPARTMENTS,
+            "workforce_tracks": WORKFORCE_TRACKS,
+            "employment_types": JOB_EMPLOYMENT_TYPES,
+            "workplace_types": WORKPLACE_TYPES,
+            "experience_ranges": EXPERIENCE_RANGES,
+            "max_notice_periods": MAX_NOTICE_PERIODS,
+            "working_days": WORKING_DAYS_OPTIONS,
+            "work_shifts": WORK_SHIFT_OPTIONS,
+        }
+
+    @staticmethod
+    def serialize_public_job_card(job: Job) -> dict:
+        company = job.company
+        client = job.client_company
+
+        # Agency Confidentiality Rule:
+        # If "Keep client name confidential" is selected, show "Hiring through [Agency Name]"
+        if job.hiring_account_type == "RECRUITMENT_AGENCY":
+            if job.is_client_confidential or not client:
+                hiring_display_name = f"Hiring through {company.name}"
+                client_visible = False
+            else:
+                hiring_display_name = f"{client.client_name} (via {company.name})"
+                client_visible = True
+        else:
+            hiring_display_name = company.name
+            client_visible = True
+
+        is_expired = bool(job.application_deadline and job.application_deadline < date.today())
+
+        return {
+            "id": job.id,
+            "slug": job.slug,
+            "job_title": job.job_title,
+            "hiring_organisation_display": hiring_display_name,
+            "hiring_account_type": job.hiring_account_type,
+            "is_client_confidential": job.is_client_confidential,
+            "client_name_visible": client_visible,
+            "company_logo_url": company.logo_url,
+            "company_verified": company.verification_status == "APPROVED",
+            "department": job.department,
+            "workforce_track": job.workforce_track,
+            "number_of_openings": job.number_of_openings,
+            "employment_type": job.employment_type,
+            "workplace_type": job.workplace_type,
+            "job_location": job.job_location,
+            "remote_location_restriction": job.remote_location_restriction,
+            "experience_range": job.experience_range,
+            "target_skills": job.target_skills or [],
+            "educational_qualification": job.educational_qualification,
+            "max_notice_period": job.max_notice_period,
+            "salary_min_lpa": float(job.salary_min_lpa) if job.salary_min_lpa is not None else None,
+            "salary_max_lpa": float(job.salary_max_lpa) if job.salary_max_lpa is not None else None,
+            "working_days": job.working_days,
+            "work_shift": job.work_shift,
+            "benefits_and_perks": job.benefits_and_perks or [],
+            "application_deadline": job.application_deadline,
+            "is_accepting_applications": (job.status == "PUBLISHED" and not is_expired),
+            "published_at": job.published_at,
+        }
+
+    @staticmethod
+    def serialize_employer_job(job: Job) -> dict:
+        base = JobService.serialize_public_job_card(job)
+        base.update(
+            {
+                "status": job.status,
+                "moderation_notes": job.moderation_notes,
+                "client_company_id": job.client_company_id,
+                "client_company_name": job.client_company.client_name if job.client_company else None,
+                "job_description": job.job_description,
+                "required_languages": job.required_languages or [],
+                "industry_experience": job.industry_experience or [],
+                "travel_required": job.travel_required,
+                "views_count": job.views_count,
+                "applications_count": job.applications_count,
+                "created_at": job.created_at,
+                "updated_at": job.updated_at,
+            }
+        )
+        return base
+
+    @staticmethod
+    async def add_agency_client_company(
+        db: AsyncSession,
+        company_id: UUID,
+        user: User,
+        payload: ClientCompanyCreateRequest,
+    ) -> dict:
+        company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+        if not company:
+            raise ResourceNotFoundError("Hiring organisation not found.")
+        if company.account_type != "RECRUITMENT_AGENCY":
+            raise Works24Exception(
+                message="Only Recruitment Agency accounts can add client companies.",
+                status_code=400,
+                code="NOT_RECRUITMENT_AGENCY",
+            )
+
+        client = AgencyClientCompany(
+            agency_company_id=company.id,
+            client_name=payload.client_name.strip(),
+            client_industry=payload.client_industry.strip() if payload.client_industry else None,
+            client_city=payload.client_city.strip() if payload.client_city else None,
+            client_website=payload.client_website.strip() if payload.client_website else None,
+            created_by_user_id=user.id,
+        )
+        db.add(client)
+        await db.flush()
+
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action="AGENCY_CLIENT_COMPANY_ADDED",
+            resource_type="AGENCY_CLIENT_COMPANY",
+            resource_id=client.id,
+        )
+        await db.commit()
+        return {
+            "id": client.id,
+            "client_name": client.client_name,
+            "client_industry": client.client_industry,
+            "client_city": client.client_city,
+            "client_website": client.client_website,
+        }
+
+    @staticmethod
+    async def save_job_draft(
+        db: AsyncSession,
+        company_id: UUID,
+        user: User,
+        payload: JobDraftRequest,
+        job_id: UUID | None = None,
+    ) -> dict:
+        company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+        if not company:
+            raise ResourceNotFoundError("Company not found.")
+
+        if job_id:
+            job = await JobRepository.get_employer_job(db, job_id, company.id)
+            if not job:
+                raise ResourceNotFoundError("Draft job not found.")
+        else:
+            job = Job(
+                company_id=company.id,
+                created_by_user_id=user.id,
+                hiring_account_type=company.account_type,
+                slug=_build_unique_slug(payload.job_title),
+            )
+            db.add(job)
+
+        job.client_company_id = payload.client_company_id
+        job.is_client_confidential = payload.is_client_confidential
+        job.job_title = payload.job_title.strip()
+        job.department = payload.department
+        job.workforce_track = payload.workforce_track
+        job.number_of_openings = payload.number_of_openings
+        job.employment_type = payload.employment_type
+        job.workplace_type = payload.workplace_type
+        job.job_location = payload.job_location.strip() if payload.job_location else None
+        job.remote_location_restriction = payload.remote_location_restriction
+        job.application_deadline = payload.application_deadline
+        job.job_description = payload.job_description
+        job.experience_range = payload.experience_range
+        job.target_skills = _normalize_skills_list(payload.target_skills)
+        job.educational_qualification = payload.educational_qualification
+        job.max_notice_period = payload.max_notice_period
+        job.required_languages = payload.required_languages
+        job.industry_experience = payload.industry_experience
+        job.travel_required = payload.travel_required
+        job.salary_min_lpa = payload.salary_min_lpa
+        job.salary_max_lpa = payload.salary_max_lpa
+        job.working_days = payload.working_days
+        job.work_shift = payload.work_shift
+        job.benefits_and_perks = payload.benefits_and_perks
+        job.status = "DRAFT"
+
+        await db.commit()
+        refreshed = await JobRepository.get_employer_job(db, job.id, company.id)
+        return {
+            "message": "Job draft saved. You can finish and publish it later.",
+            "job": JobService.serialize_employer_job(refreshed),
+        }
+
+    @staticmethod
+    async def preview_job_listing(
+        db: AsyncSession,
+        company_id: UUID,
+        payload: JobPublishRequest,
+    ) -> dict:
+        """Preview Job: renders exact candidate-facing listing card before submission."""
+        company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+        if not company:
+            raise ResourceNotFoundError("Company not found.")
+
+        client = None
+        if company.account_type == "RECRUITMENT_AGENCY":
+            if not payload.client_company_id:
+                raise Works24Exception(
+                    message="Recruitment Agencies must select or add a Client Company.",
+                    status_code=400,
+                    code="CLIENT_COMPANY_REQUIRED",
+                )
+            client = (
+                await db.execute(
+                    select(AgencyClientCompany).where(
+                        AgencyClientCompany.id == payload.client_company_id,
+                        AgencyClientCompany.agency_company_id == company.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if not client:
+                raise ResourceNotFoundError("Selected client company does not belong to your agency.")
+
+        temp_job = Job(
+            id=uuid4(),
+            slug="preview-job",
+            company=company,
+            client_company=client,
+            hiring_account_type=company.account_type,
+            is_client_confidential=payload.is_client_confidential,
+            job_title=payload.job_title,
+            department=payload.department,
+            workforce_track=payload.workforce_track,
+            number_of_openings=payload.number_of_openings,
+            employment_type=payload.employment_type,
+            workplace_type=payload.workplace_type,
+            job_location=payload.job_location,
+            remote_location_restriction=payload.remote_location_restriction,
+            application_deadline=payload.application_deadline,
+            job_description=payload.job_description,
+            experience_range=payload.experience_range,
+            target_skills=_normalize_skills_list(payload.target_skills),
+            educational_qualification=payload.educational_qualification,
+            max_notice_period=payload.max_notice_period,
+            salary_min_lpa=payload.salary_min_lpa,
+            salary_max_lpa=payload.salary_max_lpa,
+            working_days=payload.working_days,
+            work_shift=payload.work_shift,
+            benefits_and_perks=payload.benefits_and_perks,
+            status="PUBLISHED",
+        )
+        preview = JobService.serialize_public_job_card(temp_job)
+        preview["job_description"] = payload.job_description
+        return {"preview": preview}
+
+    @staticmethod
+    async def publish_job(
+        db: AsyncSession,
+        company_id: UUID,
+        user: User,
+        payload: JobPublishRequest,
+        job_id: UUID | None = None,
+    ) -> dict:
+        company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
+        if not company:
+            raise ResourceNotFoundError("Company not found.")
+
+        if company.account_type == "RECRUITMENT_AGENCY":
+            if not payload.client_company_id:
+                raise Works24Exception(
+                    message="Recruitment Agencies must select or add a Client Company before publishing.",
+                    status_code=400,
+                    code="CLIENT_COMPANY_REQUIRED",
+                )
+            client = (
+                await db.execute(
+                    select(AgencyClientCompany).where(
+                        AgencyClientCompany.id == payload.client_company_id,
+                        AgencyClientCompany.agency_company_id == company.id,
+                    )
+                )
+            ).scalar_one_or_none()
+            if not client:
+                raise ResourceNotFoundError("Selected client company does not belong to your agency.")
+
+        if job_id:
+            job = await JobRepository.get_employer_job(db, job_id, company.id)
+            if not job:
+                raise ResourceNotFoundError("Job not found.")
+        else:
+            job = Job(
+                company_id=company.id,
+                created_by_user_id=user.id,
+                hiring_account_type=company.account_type,
+                slug=_build_unique_slug(payload.job_title),
+            )
+            db.add(job)
+
+        job.client_company_id = payload.client_company_id if company.account_type == "RECRUITMENT_AGENCY" else None
+        job.is_client_confidential = payload.is_client_confidential if company.account_type == "RECRUITMENT_AGENCY" else False
+        job.job_title = payload.job_title.strip()
+        job.department = payload.department
+        job.workforce_track = payload.workforce_track
+        job.number_of_openings = payload.number_of_openings
+        job.employment_type = payload.employment_type
+        job.workplace_type = payload.workplace_type
+        job.job_location = payload.job_location.strip() if payload.job_location else None
+        job.remote_location_restriction = payload.remote_location_restriction
+        job.application_deadline = payload.application_deadline
+        job.job_description = payload.job_description.strip()
+        job.experience_range = payload.experience_range
+        job.target_skills = _normalize_skills_list(payload.target_skills)
+        job.educational_qualification = payload.educational_qualification
+        job.max_notice_period = payload.max_notice_period
+        job.required_languages = payload.required_languages
+        job.industry_experience = payload.industry_experience
+        job.travel_required = payload.travel_required
+        job.salary_min_lpa = payload.salary_min_lpa
+        job.salary_max_lpa = payload.salary_max_lpa
+        job.working_days = payload.working_days
+        job.work_shift = payload.work_shift
+        job.benefits_and_perks = payload.benefits_and_perks
+
+        # Submitted jobs enter Super Admin review queue for activation & quality moderation
+        job.status = "PENDING_REVIEW"
+        job.moderation_notes = None
+
+        await db.flush()
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action="JOB_SUBMITTED_FOR_REVIEW",
+            resource_type="JOB",
+            resource_id=job.id,
+        )
+        await db.commit()
+        refreshed = await JobRepository.get_employer_job(db, job.id, company.id)
+        return {
+            "message": "Job submitted for Super Admin review and activation.",
+            "job": JobService.serialize_employer_job(refreshed),
+        }
+
+    @staticmethod
+    async def update_employer_job_lifecycle(
+        db: AsyncSession,
+        company_id: UUID,
+        job_id: UUID,
+        user: User,
+        payload: JobLifecycleStatusRequest,
+    ) -> dict:
+        job = await JobRepository.get_employer_job(db, job_id, company_id)
+        if not job:
+            raise ResourceNotFoundError("Job not found.")
+        if job.status not in ("PUBLISHED", "PAUSED"):
+            raise Works24Exception(
+                message=f"Cannot change status to {payload.status} while job is {job.status}.",
+                status_code=400,
+                code="INVALID_JOB_STATUS_TRANSITION",
+            )
+        job.status = payload.status
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action=f"JOB_SET_{payload.status}",
+            resource_type="JOB",
+            resource_id=job.id,
+        )
+        await db.commit()
+        return JobService.serialize_employer_job(job)
+
+    @staticmethod
+    async def get_ai_matched_jobs_for_candidate(
+        db: AsyncSession,
+        user: User,
+        limit: int = 20,
+    ) -> dict:
+        profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        if not profile:
+            raise ResourceNotFoundError("Candidate profile not found.")
+
+        jobs, _ = await JobRepository.search_public_published_jobs(db=db, limit=100, offset=0)
+        scored_items: list[dict] = []
+        for job in jobs:
+            fit = score_job_for_candidate(profile, job)
+            card = JobService.serialize_public_job_card(job)
+            card["ai_match"] = fit
+            scored_items.append(card)
+
+        scored_items.sort(key=lambda item: item["ai_match"]["match_score"], reverse=True)
+        return {
+            "total_matched": len(scored_items[:limit]),
+            "items": scored_items[:limit],
+        }
+
+    @staticmethod
+    async def get_or_update_job_alerts(
+        db: AsyncSession,
+        user: User,
+        payload: JobAlertPreferenceRequest | None = None,
+    ) -> dict:
+        profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        if not profile:
+            raise ResourceNotFoundError("Candidate profile not found.")
+
+        stmt = select(CandidateJobAlertPreference).where(
+            CandidateJobAlertPreference.candidate_profile_id == profile.id
+        )
+        pref = (await db.execute(stmt)).scalar_one_or_none()
+        if not pref:
+            pref = CandidateJobAlertPreference(
+                candidate_profile_id=profile.id,
+                is_enabled=True,
+                frequency="DAILY",
+            )
+            db.add(pref)
+
+        if payload is not None:
+            pref.is_enabled = payload.is_enabled
+            pref.frequency = payload.frequency
+            await log_audit_event(
+                db=db,
+                actor_user_id=user.id,
+                action="CANDIDATE_JOB_ALERTS_UPDATED",
+                resource_type="CANDIDATE_PROFILE",
+                resource_id=profile.id,
+            )
+
+        await db.commit()
+        await db.refresh(pref)
+        return {
+            "is_enabled": pref.is_enabled,
+            "frequency": pref.frequency,
+            "last_sent_at": pref.last_sent_at,
+        }

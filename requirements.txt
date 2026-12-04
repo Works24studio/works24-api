@@ -1,0 +1,32 @@
+# Web Framework & ASGI
+fastapi==0.115.5
+uvicorn[standard]==0.32.1
+pydantic==2.10.2
+pydantic-settings==2.6.1
+python-multipart==0.0.17
+email-validator==2.2.0
+
+# Database & Migrations (PostgreSQL + SQLAlchemy)
+sqlalchemy[asyncio]==2.0.36
+asyncpg==0.30.0
+psycopg2-binary==2.9.10
+alembic==1.14.0
+
+# Auth, Security & PII Masking
+python-jose[cryptography]==3.3.0
+passlib[bcrypt]==1.7.4
+bcrypt==4.2.1
+phonenumbers==8.13.50
+
+# Redis & Celery Workers
+redis==6.1.0
+celery[redis]==5.4.0
+flower==2.0.1
+
+# CV Parsing, Fuzzy Matching & S3 Storage
+pymupdf==1.24.14
+python-docx==1.1.2
+rapidfuzz==3.10.1
+resend==2.5.1
+cloudinary==1.41.0
+httpx==0.27.2

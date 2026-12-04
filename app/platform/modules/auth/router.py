@@ -1,0 +1,163 @@
+# app/platform/modules/auth/router.py
+from fastapi import APIRouter, Depends, status, Request
+from app.core.middleware import _get_client_ip
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
+from app.platform.modules.auth.schemas import (
+    CandidateRegisterRequest,
+    EmployerRegisterRequest,
+    PlatformLoginRequest,
+    PlatformLogoutRequest,
+    PlatformRefreshRequest,
+    PlatformTokenResponse,
+    PlatformUserSummary,
+    SendOtpRequest,
+    VerifyOtpRequest,
+    ForgotPasswordRequest,
+    ForgotPasswordVerifyOtpRequest,
+    ResetPasswordRequest,
+    ResetPasswordVerifyResponse,
+)
+from app.platform.modules.auth.service import PlatformAuthService
+from app.shared.guards.platform_guard import get_current_platform_user
+from app.shared.models.user import User
+
+router = APIRouter(prefix="/auth", tags=["Platform Auth (Candidate & Employer)"])
+
+
+@router.post("/otp/send", status_code=status.HTTP_200_OK)
+async def send_verification_otp(payload: SendOtpRequest):
+    await PlatformAuthService.send_otp(
+        email=payload.email,
+        purpose=payload.purpose,
+        recipient_name=payload.recipient_name,
+    )
+    return {"message": "Verification code sent to your email."}
+
+
+@router.post("/otp/verify", status_code=status.HTTP_200_OK)
+async def verify_email_otp(
+    payload: VerifyOtpRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    await PlatformAuthService.verify_otp(
+        db=db,
+        email=payload.email,
+        code=payload.code,
+        purpose=payload.purpose,
+    )
+    return {"verified": True, "message": "Email verified successfully."}
+
+
+@router.post(
+    "/register/candidate",
+    response_model=PlatformTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def register_candidate(
+    payload: CandidateRegisterRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.register_candidate(db=db, payload=payload)
+
+
+@router.post(
+    "/register/employer",
+    response_model=PlatformTokenResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def register_employer(
+    payload: EmployerRegisterRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.register_employer(db=db, payload=payload)
+
+
+@router.post("/login", response_model=PlatformTokenResponse, status_code=status.HTTP_200_OK)
+async def platform_login(
+    payload: PlatformLoginRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.login(
+        db=db,
+        email=payload.email,
+        password=payload.password,
+    )
+
+
+@router.post("/refresh", response_model=PlatformTokenResponse, status_code=status.HTTP_200_OK)
+async def platform_refresh(
+    payload: PlatformRefreshRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.refresh_session(
+        db=db,
+        raw_refresh_token=payload.refresh_token,
+    )
+
+
+@router.post("/logout", status_code=status.HTTP_204_NO_CONTENT)
+async def platform_logout(
+    payload: PlatformLogoutRequest,
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    await PlatformAuthService.logout(
+        db=db,
+        user=current_user,
+        raw_refresh_token=payload.refresh_token,
+    )
+
+@router.post("/forgot-password", status_code=status.HTTP_200_OK)
+async def platform_forgot_password(
+    payload: ForgotPasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    await PlatformAuthService.request_password_reset(
+        db=db,
+        email=payload.email,
+        client_ip=_get_client_ip(request),
+    )
+    return {
+        "message": "If an active account exists for that email, a 6-digit password reset code has been sent."
+    }
+
+
+@router.post(
+    "/forgot-password/verify-otp",
+    response_model=ResetPasswordVerifyResponse,
+    status_code=status.HTTP_200_OK,
+)
+async def platform_verify_forgot_password_otp(
+    payload: ForgotPasswordVerifyOtpRequest,
+    db: AsyncSession = Depends(get_db),
+):
+    reset_token = await PlatformAuthService.verify_password_reset_otp(
+        db=db,
+        email=payload.email,
+        code=payload.code,
+    )
+    return ResetPasswordVerifyResponse(reset_token=reset_token)
+
+
+@router.post("/reset-password", status_code=status.HTTP_200_OK)
+async def platform_reset_password(
+    payload: ResetPasswordRequest,
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    await PlatformAuthService.reset_password(
+        db=db,
+        payload=payload,
+        client_ip=_get_client_ip(request),
+    )
+    return {"message": "Password reset successful. Please sign in with your new password."}
+
+@router.get("/me", response_model=PlatformUserSummary, status_code=status.HTTP_200_OK)
+async def platform_me(
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.get_user_summary(db=db, user=current_user)

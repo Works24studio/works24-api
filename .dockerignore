@@ -1,0 +1,38 @@
+# Git & Documentation
+.git
+.gitignore
+README.md
+docs/
+
+# Local Python Virtual Environments
+.venv
+venv
+ENV
+env
+__pycache__
+*.py[cod]
+*.egg-info
+
+# Environment & Secrets (injected via docker-compose / runtime)
+.env
+.env.*
+!.env.example
+
+# Tests, Caches & Linting
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Celery runtime files & Logs
+celerybeat-schedule
+celerybeat.pid
+*.log
+logs/
+
+# IDE & OS metadata
+.vscode
+.idea
+.DS_Store
+Thumbs.db
