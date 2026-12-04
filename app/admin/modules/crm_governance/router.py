@@ -180,19 +180,25 @@ async def get_celery_worker_health(
 ):
     """Inspects Redis queue depths, Beat schedules, and active Celery workers."""
     r = get_redis()
-    queues = {}
-    for q_name in ("default", "notifications", "matching", "cv_parsing"):
-        queues[q_name] = await r.llen(q_name)
+    queues: dict[str, int] = {}
+    try:
+        for q_name in ("default", "notifications", "matching", "cv_parsing"):
+            queues[q_name] = int(await r.llen(q_name))
+    finally:
+        await r.aclose()
 
-    inspector = celery_app.control.inspect(timeout=1.5)
-    active_workers = inspector.ping() or {}
+    active_workers: dict = {}
+    try:
+        inspector = celery_app.control.inspect(timeout=1.5)
+        active_workers = inspector.ping() or {}
+    except Exception:
+        active_workers = {}
 
     return {
         "active_workers": list(active_workers.keys()),
         "queue_depths": queues,
         "beat_schedules": list(celery_app.conf.beat_schedule.keys()),
     }
-
 
 @router.post("/system/workers/trigger/{task_alias}", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_scheduled_worker_task(
