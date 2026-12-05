@@ -4,6 +4,19 @@ from uuid import UUID
 from pydantic import BaseModel, Field, model_validator
 
 
+class JobAtsPipelineSnapshot(BaseModel):
+    total_applications: int = 0
+    applied_count: int = 0
+    viewed_count: int = 0
+    shortlisted_count: int = 0
+    interview_scheduled_count: int = 0
+    offered_count: int = 0
+    hired_count: int = 0
+    rejected_count: int = 0
+    withdrawn_count: int = 0
+    average_ai_match_score: float | None = None
+
+
 class AdminJobTelemetryResponse(BaseModel):
     pending_review_count: int
     published_live_count: int
@@ -33,6 +46,7 @@ class AdminJobListItem(BaseModel):
     application_deadline: date | None
     views_count: int
     applications_count: int
+    ats_summary: JobAtsPipelineSnapshot | None = None
     created_at: datetime
     updated_at: datetime
 
@@ -57,22 +71,23 @@ class AdminJobDetailResponse(AdminJobListItem):
     reviewed_at: datetime | None
     published_at: datetime | None
     posted_by_email: str | None
+    ats_pipeline: JobAtsPipelineSnapshot
 
 
 class AdminJobModerationDecisionRequest(BaseModel):
-    decision: Literal["APPROVE_AND_ACTIVATE", "REJECT", "SUSPEND"]
+    decision: Literal["APPROVE_AND_ACTIVATE", "REJECT", "SUSPEND", "CLOSE", "REOPEN_REVIEW"]
     moderation_notes: str | None = Field(
         default=None,
         max_length=2000,
-        description="Required when rejecting or suspending a job listing so the employer/agency sees why.",
+        description="Required when rejecting, suspending, or closing a job listing.",
     )
 
     @model_validator(mode="after")
     def validate_notes_on_negative_action(self) -> "AdminJobModerationDecisionRequest":
-        if self.decision in ("REJECT", "SUSPEND") and not (
+        if self.decision in ("REJECT", "SUSPEND", "CLOSE") and not (
             self.moderation_notes and len(self.moderation_notes.strip()) >= 10
         ):
             raise ValueError(
-                "Please provide clear moderation_notes (at least 10 characters) when rejecting or suspending a job."
+                "Please share a clear reason (at least 10 characters) when rejecting, suspending, or closing a job."
             )
         return self

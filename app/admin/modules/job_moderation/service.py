@@ -1,18 +1,51 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.admin.modules.job_moderation.repository import AdminJobModerationRepository
+from app.admin.modules.job_moderation.repository import (
+    JOB_GOV_TELEMETRY_KEY,
+    AdminJobModerationRepository,
+)
 from app.admin.modules.job_moderation.schemas import AdminJobModerationDecisionRequest
 from app.core.audit import log_audit_event
+from app.core.config import settings
+from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete, cache_delete_pattern, cache_get_json, cache_set_json
 from app.shared.models.job import Job
 from app.shared.models.user import User
+
+logger = logging.getLogger(__name__)
+
+
+def _job_detail_cache_key(job_id: UUID) -> str:
+    return f"admin:job_gov:detail:{job_id}"
+
+
+def _fire_and_forget_email(to_email: str | None, subject: str, html_body: str) -> None:
+    if not to_email:
+        return
+    task = asyncio.create_task(send_email(to_email=to_email, subject=subject, html_body=html_body))
+
+    def _on_done(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception():
+            logger.warning("Job moderation notification email failed for %s: %s", to_email, t.exception())
+
+    task.add_done_callback(_on_done)
 
 
 class AdminJobModerationService:
     @staticmethod
-    def serialize_list_item(job: Job) -> dict:
+    async def _invalidate_job_pipeline_caches(job: Job) -> None:
+        await cache_delete(JOB_GOV_TELEMETRY_KEY, _job_detail_cache_key(job.id))
+        await cache_delete_pattern("public:jobs:*")
+        await cache_delete_pattern("candidate:ai_match:*")
+        await cache_delete_pattern(f"employer:jobs:{job.company_id}:*")
+
+    @staticmethod
+    def serialize_list_item(job: Job, ats_summary: dict | None = None) -> dict:
         return {
             "job_id": job.id,
             "slug": job.slug,
@@ -34,18 +67,25 @@ class AdminJobModerationService:
             "application_deadline": job.application_deadline,
             "views_count": job.views_count,
             "applications_count": job.applications_count,
+            "ats_summary": ats_summary,
             "created_at": job.created_at,
             "updated_at": job.updated_at,
         }
 
     @staticmethod
     async def get_job_detail(db: AsyncSession, job_id: UUID) -> dict:
+        cache_key = _job_detail_cache_key(job_id)
+        cached = await cache_get_json(cache_key)
+        if cached is not None:
+            return cached
+
         record = await AdminJobModerationRepository.get_job_with_poster(db, job_id)
         if not record:
-            raise ResourceNotFoundError("Job posting not found.")
+            raise ResourceNotFoundError("We couldn't find that job posting.")
         job, poster_email = record
 
-        detail = AdminJobModerationService.serialize_list_item(job)
+        ats_pipeline = await AdminJobModerationRepository.get_job_ats_pipeline_snapshot(db, job.id)
+        detail = AdminJobModerationService.serialize_list_item(job, ats_summary=ats_pipeline)
         detail.update(
             {
                 "workforce_track": job.workforce_track,
@@ -67,8 +107,10 @@ class AdminJobModerationService:
                 "reviewed_at": job.reviewed_at,
                 "published_at": job.published_at,
                 "posted_by_email": poster_email,
+                "ats_pipeline": ats_pipeline,
             }
         )
+        await cache_set_json(cache_key, detail, ttl_seconds=30)
         return detail
 
     @staticmethod
@@ -80,39 +122,84 @@ class AdminJobModerationService:
     ) -> dict:
         record = await AdminJobModerationRepository.get_job_with_poster(db, job_id)
         if not record:
-            raise ResourceNotFoundError("Job posting not found.")
-        job, _ = record
+            raise ResourceNotFoundError("We couldn't find that job posting.")
+        job, poster_email = record
 
         now = datetime.now(timezone.utc)
+        notes = payload.moderation_notes.strip() if payload.moderation_notes else None
 
         if payload.decision == "APPROVE_AND_ACTIVATE":
             if job.status == "DRAFT":
                 raise Works24Exception(
-                    message="Cannot activate an unsubmitted DRAFT job.",
+                    message="This job is still a private draft—ask the employer to submit it for review first.",
                     status_code=400,
                     code="CANNOT_ACTIVATE_DRAFT",
                 )
             job.status = "PUBLISHED"
-            job.moderation_notes = payload.moderation_notes.strip() if payload.moderation_notes else None
+            job.moderation_notes = notes
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             if not job.published_at:
                 job.published_at = now
             audit_action = "ADMIN_JOB_APPROVED_AND_ACTIVATED"
+            email_subject = f"Live on Works24: {job.job_title} is now published"
+            email_body = (
+                f"<p>Hi {job.company.name} team,</p>"
+                f"<p>Your job listing <strong>{job.job_title}</strong> has been approved and is now <strong>PUBLISHED</strong> for candidates.</p>"
+                f"<p><a href='{settings.EMPLOYER_PORTAL_URL}/employer/jobs'>Manage Job &amp; Applicants</a></p>"
+            )
 
         elif payload.decision == "REJECT":
             job.status = "REJECTED"
-            job.moderation_notes = payload.moderation_notes.strip() if payload.moderation_notes else None
+            job.moderation_notes = notes
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_REJECTED"
+            email_subject = f"Updates needed for your job posting: {job.job_title}"
+            email_body = (
+                f"<p>Hi {job.company.name} team,</p>"
+                f"<p>Your job listing <strong>{job.job_title}</strong> wasn't approved for publishing yet.</p>"
+                f"<p><strong>Review note:</strong> {notes}</p>"
+                f"<p><a href='{settings.EMPLOYER_PORTAL_URL}/employer/jobs'>Edit &amp; Resubmit</a></p>"
+            )
 
-        else:  # SUSPEND
+        elif payload.decision == "SUSPEND":
             job.status = "SUSPENDED"
-            job.moderation_notes = payload.moderation_notes.strip() if payload.moderation_notes else None
+            job.moderation_notes = notes
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_SUSPENDED"
+            email_subject = f"Listing paused by Works24 moderation: {job.job_title}"
+            email_body = (
+                f"<p>Hi {job.company.name} team,</p>"
+                f"<p>Your listing <strong>{job.job_title}</strong> has been temporarily <strong>SUSPENDED</strong> from public discovery.</p>"
+                f"<p><strong>Reason:</strong> {notes}</p>"
+            )
+
+        elif payload.decision == "CLOSE":
+            job.status = "CLOSED"
+            job.moderation_notes = notes
+            job.reviewed_by_admin_id = admin_user.id
+            job.reviewed_at = now
+            audit_action = "ADMIN_JOB_CLOSED"
+            email_subject = f"Job listing closed: {job.job_title}"
+            email_body = (
+                f"<p>Hi {job.company.name} team,</p>"
+                f"<p>The listing <strong>{job.job_title}</strong> has been marked as <strong>CLOSED</strong>.</p>"
+                f"<p><strong>Note:</strong> {notes}</p>"
+            )
+
+        else:  # REOPEN_REVIEW
+            job.status = "PENDING_REVIEW"
+            job.moderation_notes = notes
+            job.reviewed_by_admin_id = admin_user.id
+            job.reviewed_at = now
+            audit_action = "ADMIN_JOB_REOPENED_FOR_REVIEW"
+            email_subject = f"Job reopened for review: {job.job_title}"
+            email_body = (
+                f"<p>Hi {job.company.name} team,</p>"
+                f"<p>Your listing <strong>{job.job_title}</strong> has been moved back to <strong>PENDING REVIEW</strong>.</p>"
+            )
 
         await log_audit_event(
             db=db,
@@ -122,4 +209,6 @@ class AdminJobModerationService:
             resource_id=job.id,
         )
         await db.commit()
+        await AdminJobModerationService._invalidate_job_pipeline_caches(job)
+        _fire_and_forget_email(poster_email or job.company.work_email, email_subject, email_body)
         return await AdminJobModerationService.get_job_detail(db, job.id)

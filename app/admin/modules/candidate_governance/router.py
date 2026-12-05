@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.admin.modules.candidate_governance.repository import CandidateGovernanceRepository
 from app.admin.modules.candidate_governance.schemas import (
+    AdminCandidateActionLogItem,
     AdminCandidateDetailResponse,
     AdminCandidateListItem,
     CandidateProfileModerationRequest,
@@ -14,6 +15,7 @@ from app.admin.modules.candidate_governance.service import CandidateGovernanceSe
 from app.admin.modules.employer_governance.schemas import UserAccountStatusRequest
 from app.admin.modules.employer_governance.service import EmployerGovernanceService
 from app.core.database import get_db
+from app.core.redis import cache_delete_pattern
 from app.platform.modules.candidate.tenure_engine import format_tenure_label
 from app.shared.guards.admin_guard import require_admin_permission
 from app.shared.models.user import User
@@ -30,7 +32,7 @@ async def list_candidates(
     city: str | None = Query(default=None),
     min_completeness: int | None = Query(default=None, ge=0, le=100),
     has_cv: bool | None = Query(default=None),
-    q: str | None = Query(default=None, description="Search by name, email, headline, or skill"),
+    q: str | None = Query(default=None, description="Search by name, email, phone, headline, or skill"),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
     _: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
@@ -68,7 +70,9 @@ async def list_candidates(
                 total_experience_label=format_tenure_label(profile.total_experience_months),
                 completeness_score=profile.completeness_score,
                 has_cv=bool(profile.cv_public_id),
-                cv_quality_score=float(profile.cv_quality_score) if profile.cv_quality_score is not None else None,
+                cv_quality_score=(
+                    float(profile.cv_quality_score) if profile.cv_quality_score is not None else None
+                ),
                 cv_match_score=profile.cv_match_score,
                 profile_updated_at=profile.profile_updated_at,
                 created_at=profile.created_at,
@@ -85,6 +89,19 @@ async def get_candidate_detail(
     db: AsyncSession = Depends(get_db),
 ):
     return await CandidateGovernanceService.get_candidate_detail(db=db, profile_id=profile_id)
+
+
+@router.get(
+    "/{profile_id}/actions",
+    response_model=list[AdminCandidateActionLogItem],
+    status_code=status.HTTP_200_OK,
+)
+async def get_candidate_admin_actions(
+    profile_id: UUID,
+    _: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await CandidateGovernanceService.list_candidate_actions(db=db, profile_id=profile_id)
 
 
 @router.patch(
@@ -113,9 +130,11 @@ async def suspend_or_activate_candidate_user(
     admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await EmployerGovernanceService.update_user_account_status(
+    result = await EmployerGovernanceService.update_user_account_status(
         db=db,
         target_user_id=user_id,
         admin_user=admin_user,
         payload=payload,
     )
+    await cache_delete_pattern("admin:cand_gov:*")
+    return result

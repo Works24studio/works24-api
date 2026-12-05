@@ -1,3 +1,6 @@
+import asyncio
+import logging
+import secrets
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -8,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.audit import log_audit_event
 from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
-from app.core.redis import is_email_otp_verified
+from app.core.redis import cache_delete, cache_delete_pattern, is_email_otp_verified
 from app.core.security import hash_password
 from app.core.storage import delete_company_logo, upload_company_logo
 from app.platform.modules.employer.constants import (
@@ -27,8 +30,28 @@ from app.shared.models.company import AgencyClient, Company, CompanyMember
 from app.shared.models.rbac import Role, UserRoleAssignment
 from app.shared.models.user import User, UserCredential
 
+logger = logging.getLogger(__name__)
+
+
+def _fire_and_forget(coro) -> None:
+    task = asyncio.create_task(coro)
+
+    def _on_done(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception():
+            logger.warning("Background employer task failed: %s", t.exception())
+
+    task.add_done_callback(_on_done)
+
 
 class EmployerService:
+    @staticmethod
+    async def _invalidate_employer_pipeline_caches(company_id: UUID, user_id: UUID | None = None) -> None:
+        await cache_delete(f"employer:team:{company_id}")
+        await cache_delete_pattern("public:jobs:*")
+        await cache_delete_pattern(f"employer:jobs:{company_id}:*")
+        if user_id:
+            await cache_delete_pattern(f"auth:perm:{user_id}:*")
+
     @staticmethod
     def get_form_metadata() -> dict:
         return {
@@ -72,6 +95,7 @@ class EmployerService:
             "planned_hires": company.planned_hires,
             "recruiter_team_size": company.recruiter_team_size,
             "is_authorized": company.is_authorized,
+            "can_create_jobs": company.profile_status == "ACTIVE",
             "next_cta_label": cta_label,
             "created_at": company.created_at,
             "updated_at": company.updated_at,
@@ -81,7 +105,7 @@ class EmployerService:
     async def get_profile(db: AsyncSession, company_id: UUID) -> dict:
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
         return EmployerService._serialize_profile(company)
 
     @staticmethod
@@ -91,13 +115,9 @@ class EmployerService:
         actor_user: User,
         new_account_type: str,
     ) -> dict:
-        """
-        Rule: If user switches account types before creating a profile,
-        keep shared details and reset the authorisation checkbox.
-        """
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         if company.account_type != new_account_type:
             company.account_type = new_account_type
@@ -120,6 +140,7 @@ class EmployerService:
             )
             await db.commit()
             await db.refresh(company)
+            await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
 
         return EmployerService._serialize_profile(company)
 
@@ -130,10 +151,9 @@ class EmployerService:
         actor_user: User,
         payload: HiringProfileDraftRequest,
     ) -> dict:
-        """Saves incomplete details privately and returns the exact UX confirmation message."""
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         data = payload.model_dump(exclude_unset=True)
         if "organisation_name" in data and data["organisation_name"]:
@@ -162,9 +182,10 @@ class EmployerService:
         )
         await db.commit()
         await db.refresh(company)
+        await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
 
         return {
-            "message": "Draft saved. You can finish your profile later.",
+            "message": "Your hiring profile draft is saved—finish and publish whenever you're ready.",
             "profile": EmployerService._serialize_profile(company),
         }
 
@@ -175,10 +196,9 @@ class EmployerService:
         actor_user: User,
         payload: HiringProfileSubmitRequest,
     ) -> dict:
-        """Creates or updates the full Hiring Profile after verifying work email OTP & authorisation."""
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         normalized_work_email = payload.work_email.strip().lower()
         already_verified_same_email = (
@@ -189,7 +209,7 @@ class EmployerService:
             otp_ok = await is_email_otp_verified(normalized_work_email, purpose="verify_email")
             if not otp_ok:
                 raise Works24Exception(
-                    message="Please verify your work email with the 6-digit code before saving.",
+                    message="Please verify your work email with the 6-digit code before saving your profile.",
                     status_code=400,
                     code="WORK_EMAIL_NOT_VERIFIED",
                 )
@@ -235,6 +255,7 @@ class EmployerService:
         )
         await db.commit()
         await db.refresh(company)
+        await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
 
         return EmployerService._serialize_profile(company)
 
@@ -247,7 +268,7 @@ class EmployerService:
     ) -> dict:
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         old_public_id = company.logo_public_id
         uploaded = await upload_company_logo(file=file, company_id=str(company.id))
@@ -256,7 +277,7 @@ class EmployerService:
         company.logo_url = uploaded.secure_url
 
         if old_public_id:
-            delete_company_logo(old_public_id)
+            _fire_and_forget(asyncio.to_thread(delete_company_logo, old_public_id))
 
         await log_audit_event(
             db=db,
@@ -266,18 +287,20 @@ class EmployerService:
             resource_id=company.id,
         )
         await db.commit()
-        return {"logo_url": company.logo_url, "message": "Organisation logo updated."}
+        await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
+        return {"logo_url": company.logo_url, "message": "Your organization logo has been updated."}
 
     @staticmethod
     async def remove_logo(db: AsyncSession, company_id: UUID, actor_user: User) -> dict:
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         if company.logo_public_id:
-            delete_company_logo(company.logo_public_id)
+            old_public_id = company.logo_public_id
             company.logo_public_id = None
             company.logo_url = None
+            _fire_and_forget(asyncio.to_thread(delete_company_logo, old_public_id))
 
             await log_audit_event(
                 db=db,
@@ -287,8 +310,9 @@ class EmployerService:
                 resource_id=company.id,
             )
             await db.commit()
+            await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
 
-        return {"logo_url": None, "message": "Organisation logo removed."}
+        return {"logo_url": None, "message": "Organization logo removed."}
 
     @staticmethod
     async def invite_team_member(
@@ -299,14 +323,12 @@ class EmployerService:
     ) -> dict:
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         normalized_email = payload.email.strip().lower()
         target_user = (await db.execute(select(User).where(User.email == normalized_email))).scalar_one_or_none()
 
         if not target_user:
-            import secrets
-
             temp_password = f"W24@{secrets.token_urlsafe(8)}"
             target_user = User(email=normalized_email, account_status="ACTIVE", is_verified=False)
             db.add(target_user)
@@ -324,7 +346,7 @@ class EmployerService:
 
         if existing_member:
             raise Works24Exception(
-                message="This user is already a member of your organisation.",
+                message="This team member is already part of your hiring workspace.",
                 status_code=409,
                 code="MEMBER_ALREADY_EXISTS",
             )
@@ -355,11 +377,18 @@ class EmployerService:
             resource_id=target_user.id,
         )
         await db.commit()
+        await EmployerService._invalidate_employer_pipeline_caches(company.id, target_user.id)
 
-        await send_email(
-            to_email=normalized_email,
-            subject=f"You've been added to {company.name} on Works24",
-            html_body=f"<p>Hi {payload.full_name},</p><p>You have been added as <strong>{payload.role_name}</strong> for <strong>{company.name}</strong> on Works24.</p>",
+        _fire_and_forget(
+            send_email(
+                to_email=normalized_email,
+                subject=f"Welcome to {company.name} on Works24",
+                html_body=(
+                    f"<p>Hi {payload.full_name},</p>"
+                    f"<p>You've been added as <strong>{payload.role_name.replace('_', ' ').title()}</strong> "
+                    f"for <strong>{company.name}</strong> on Works24.</p>"
+                ),
+            )
         )
 
         return {
@@ -380,11 +409,11 @@ class EmployerService:
     ) -> AgencyClient:
         company = await EmployerRepository.get_company_by_id(db, company_id)
         if not company:
-            raise ResourceNotFoundError("Hiring profile not found.")
+            raise ResourceNotFoundError("We couldn't find that hiring workspace.")
 
         if company.account_type != "RECRUITMENT_AGENCY":
             raise Works24Exception(
-                message="Only Recruitment Agencies can register client companies.",
+                message="Client company management is available for Recruitment Agency accounts.",
                 status_code=403,
                 code="AGENCY_ONLY_FEATURE",
             )
@@ -413,4 +442,5 @@ class EmployerService:
         )
         await db.commit()
         await db.refresh(client)
+        await EmployerService._invalidate_employer_pipeline_caches(company.id, actor_user.id)
         return client

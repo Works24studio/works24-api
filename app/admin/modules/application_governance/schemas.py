@@ -25,11 +25,13 @@ class AdminApplicationListItem(BaseModel):
     job_title: str
     company_id: UUID
     company_name: str
-    client_company_name: str | None
+    hiring_account_type: str | None = None
+    client_company_name: str | None = None
     is_client_confidential: bool
     candidate_profile_id: UUID
     candidate_name: str
     candidate_email: str
+    candidate_phone: str | None = None
     applied_at: datetime
     updated_at: datetime
 

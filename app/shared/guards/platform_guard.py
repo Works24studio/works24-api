@@ -13,6 +13,7 @@ from app.core.exceptions import (
     InvalidCredentialsError,
     PermissionDeniedError,
 )
+from app.core.redis import cache_get_json, cache_set_json
 from app.core.security import decode_access_token
 from app.shared.models.user import User
 from app.shared.rbac.constants import PermissionCode
@@ -33,21 +34,21 @@ async def get_current_platform_user(
     db: AsyncSession = Depends(get_db),
 ) -> User:
     if not credentials or not credentials.credentials:
-        raise InvalidCredentialsError("Missing platform authentication token.")
+        raise InvalidCredentialsError("Please sign in to continue.")
 
     try:
         payload = decode_access_token(credentials.credentials)
         if payload.get("aud") != PLATFORM_TOKEN_AUDIENCE:
-            raise PermissionDeniedError("Invalid token audience for Platform Portal.")
+            raise PermissionDeniedError("Please sign in through the Works24 Candidate or Employer portal.")
         user_id = UUID(payload["sub"])
     except PermissionDeniedError:
         raise
     except (ValueError, TypeError) as exc:
-        raise InvalidCredentialsError("Invalid or expired platform token.") from exc
+        raise InvalidCredentialsError("Your session has expired. Please sign in again.") from exc
 
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if not user:
-        raise InvalidCredentialsError("User account not found.")
+        raise InvalidCredentialsError("We couldn't find your account. Please sign in again.")
 
     if user.account_status != "ACTIVE":
         raise AccountSuspendedError()
@@ -60,6 +61,11 @@ def require_candidate_permission(permission: PermissionCode) -> Callable:
         user: User = Depends(get_current_platform_user),
         db: AsyncSession = Depends(get_db),
     ) -> User:
+        perm_cache_key = f"auth:perm:{user.id}:global:{permission.value}"
+        cached_perm = await cache_get_json(perm_cache_key)
+        if cached_perm is True:
+            return user
+
         allowed = await PermissionService.has_permission(
             db=db,
             user_id=user.id,
@@ -67,7 +73,9 @@ def require_candidate_permission(permission: PermissionCode) -> Callable:
             company_id=None,
         )
         if not allowed:
-            raise PermissionDeniedError(f"Candidate permission required: {permission.value}")
+            raise PermissionDeniedError("Your account doesn't have access to this job seeker feature.")
+
+        await cache_set_json(perm_cache_key, True, ttl_seconds=60)
         return user
 
     return _guard
@@ -80,11 +88,16 @@ def require_company_permission(permission: PermissionCode) -> Callable:
         db: AsyncSession = Depends(get_db),
     ) -> CompanyScopedPrincipal:
         if not x_company_id:
-            raise PermissionDeniedError("X-Company-ID header is required for employer operations.")
+            raise PermissionDeniedError("Please select your active company or agency workspace to continue.")
         try:
             company_uuid = UUID(x_company_id)
         except ValueError as exc:
-            raise PermissionDeniedError("Invalid X-Company-ID header format.") from exc
+            raise PermissionDeniedError("The selected company workspace ID isn't valid.") from exc
+
+        perm_cache_key = f"auth:perm:{user.id}:{company_uuid}:{permission.value}"
+        cached_perm = await cache_get_json(perm_cache_key)
+        if cached_perm is True:
+            return CompanyScopedPrincipal(user=user, company_id=company_uuid)
 
         allowed = await PermissionService.has_permission(
             db=db,
@@ -93,9 +106,9 @@ def require_company_permission(permission: PermissionCode) -> Callable:
             company_id=company_uuid,
         )
         if not allowed:
-            raise PermissionDeniedError(
-                f"Missing company permission '{permission.value}' for company {company_uuid}."
-            )
+            raise PermissionDeniedError("You don't have permission for this action in the selected workspace.")
+
+        await cache_set_json(perm_cache_key, True, ttl_seconds=60)
         return CompanyScopedPrincipal(user=user, company_id=company_uuid)
 
     return _guard

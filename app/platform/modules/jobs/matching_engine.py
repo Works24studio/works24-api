@@ -6,13 +6,37 @@ from app.shared.intelligence.normalizers import normalize_skill_tag
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.job import Job
 
+CITY_CLUSTER_ALIASES: dict[str, str] = {
+    "bangalore": "bengaluru",
+    "bengaluru": "bengaluru",
+    "gurgaon": "delhi-ncr",
+    "gurugram": "delhi-ncr",
+    "noida": "delhi-ncr",
+    "greater noida": "delhi-ncr",
+    "new delhi": "delhi-ncr",
+    "delhi": "delhi-ncr",
+    "delhi ncr": "delhi-ncr",
+    "faridabad": "delhi-ncr",
+    "ghaziabad": "delhi-ncr",
+    "navi mumbai": "mumbai",
+    "thane": "mumbai",
+    "mumbai": "mumbai",
+    "secunderabad": "hyderabad",
+    "hyderabad": "hyderabad",
+    "pimpri-chinchwad": "pune",
+    "pune": "pune",
+}
+
+
+def _canonical_city(city: str | None) -> str:
+    if not city:
+        return ""
+    cleaned = " ".join(city.strip().lower().split())
+    return CITY_CLUSTER_ALIASES.get(cleaned, cleaned)
+
 
 def compute_skill_gap(profile: CandidateProfile, job: Job) -> dict:
-    """
-    On each job page, shows the skills the candidate already has and the skills they could add or learn.
-    Example: 'You have Microsoft Excel and Reporting. This role also asks for Power BI.'
-    """
-    candidate_skills_map = {s.canonical_name.lower(): s.canonical_name for s in profile.skills}
+    candidate_skills_map = {s.canonical_name.lower(): s.canonical_name for s in (profile.skills or [])}
     job_target_skills = job.target_skills or []
 
     matched: list[str] = []
@@ -32,16 +56,16 @@ def compute_skill_gap(profile: CandidateProfile, job: Job) -> dict:
     total = len(matched) + len(missing)
 
     if total == 0:
-        summary = "No specific target skills listed for this role."
+        summary = "This listing doesn't restrict to specific skill tags—your overall experience and role alignment carry the most weight."
     elif matched and missing:
         have_str = " and ".join(matched[:2]) if len(matched) <= 2 else f"{', '.join(matched[:2])}, and {len(matched) - 2} more"
         need_str = " and ".join(missing[:2]) if len(missing) <= 2 else f"{', '.join(missing[:2])}, and {len(missing) - 2} more"
-        summary = f"You have {have_str}. This role also asks for {need_str}."
+        summary = f"You already bring {have_str}. Highlighting {need_str} on your profile will make your application even stronger."
     elif matched and not missing:
-        summary = f"Great fit! You already have all {total} target skills listed for this role."
+        summary = f"Strong match — you already have all {total} core skills listed for this role."
     else:
         need_str = ", ".join(missing[:3])
-        summary = f"This role asks for {need_str} — consider adding relevant skills or certifications to your profile."
+        summary = f"This role emphasizes {need_str}. If you've worked with any of these, add them to your profile before applying."
 
     return {
         "auth_required": False,
@@ -54,13 +78,6 @@ def compute_skill_gap(profile: CandidateProfile, job: Job) -> dict:
 
 
 def score_job_for_candidate(profile: CandidateProfile, job: Job) -> dict:
-    """
-    Scores a job out of 100 for AI Match Jobs:
-      - Skills Overlap (45 pts)
-      - Experience Range Fit (25 pts)
-      - Location & Workplace Mode (20 pts)
-      - Notice Period & CTC Alignment (10 pts)
-    """
     reasons: list[str] = []
     skill_gap = compute_skill_gap(profile, job)
     total_req = skill_gap["total_required_count"]
@@ -70,16 +87,16 @@ def score_job_for_candidate(profile: CandidateProfile, job: Job) -> dict:
     if total_req > 0:
         skill_pts = round((matched_cnt / total_req) * 45.0, 1)
         if matched_cnt > 0:
-            reasons.append(f"Matches {matched_cnt} of {total_req} required skills.")
+            reasons.append(f"Matches {matched_cnt} of {total_req} core skills.")
     else:
         skill_pts = 30.0
 
     # 2. Experience Range Fit (25 pts)
-    cand_months = profile.total_experience_months
+    cand_months = profile.total_experience_months or 0
     min_m, max_m = EXPERIENCE_RANGE_MONTH_BOUNDS.get(job.experience_range or "ANY", (0, 600))
     if min_m <= cand_months <= max_m:
         exp_pts = 25.0
-        reasons.append("Matches your experience level.")
+        reasons.append("Fits your experience level.")
     elif abs(cand_months - min_m) <= 12 or abs(cand_months - max_m) <= 12:
         exp_pts = 15.0
     else:
@@ -87,14 +104,14 @@ def score_job_for_candidate(profile: CandidateProfile, job: Job) -> dict:
 
     # 3. Location & Workplace Mode (20 pts)
     loc_pts = 0.0
-    pref_locs = {c.strip().lower() for c in (profile.preferred_work_locations or []) if c}
+    pref_locs = {_canonical_city(c) for c in (profile.preferred_work_locations or []) if c}
     if profile.current_city:
-        pref_locs.add(profile.current_city.strip().lower())
+        pref_locs.add(_canonical_city(profile.current_city))
+    pref_locs.discard("")
 
-    job_loc_norm = (job.job_location or "").strip().lower()
-    if job.workplace_type == "REMOTE":
-        loc_pts += 12.0
-    elif job_loc_norm and job_loc_norm in pref_locs:
+    job_loc_canon = _canonical_city(job.job_location)
+    loc_match = job.workplace_type == "REMOTE" or (bool(job_loc_canon) and job_loc_canon in pref_locs)
+    if loc_match:
         loc_pts += 12.0
 
     mode_match = False
@@ -107,10 +124,12 @@ def score_job_for_candidate(profile: CandidateProfile, job: Job) -> dict:
     else:
         loc_pts += 5.0
 
-    if mode_match and (job.workplace_type == "REMOTE" or (job_loc_norm and job_loc_norm in pref_locs)):
+    if mode_match and loc_match:
         mode_label = job.workplace_type.capitalize()
         reasons.append(f"{mode_label} role in your preferred location.")
-    elif job_loc_norm and job_loc_norm in pref_locs:
+    elif job.workplace_type == "REMOTE":
+        reasons.append("Remote role open to your location.")
+    elif job_loc_canon and job_loc_canon in pref_locs:
         reasons.append(f"Located in your preferred city ({job.job_location}).")
 
     # 4. Notice Period & CTC Alignment (10 pts)
@@ -120,15 +139,16 @@ def score_job_for_candidate(profile: CandidateProfile, job: Job) -> dict:
     if cand_notice <= max_allowed_days:
         pref_pts += 5.0
 
-    if profile.expected_annual_ctc_min and job.salary_max_lpa:
-        expected_lpa = float(profile.expected_annual_ctc_min) / 100000.0
-        if float(job.salary_max_lpa) >= expected_lpa * 0.9:
+    ctc_ref = profile.expected_annual_ctc_min or profile.expected_annual_ctc_max
+    if ctc_ref and job.salary_max_lpa:
+        expected_lpa = float(ctc_ref) / 100000.0
+        if expected_lpa <= 0 or float(job.salary_max_lpa) >= expected_lpa * 0.9:
             pref_pts += 5.0
     else:
         pref_pts += 4.0
 
     total_score = int(round(min(100.0, skill_pts + exp_pts + loc_pts + pref_pts)))
-    explanation = " ".join(reasons) if reasons else "Aligns with your Works24 career profile."
+    explanation = " ".join(reasons) if reasons else "Matches your Works24 career profile preferences."
 
     return {
         "match_score": total_score,

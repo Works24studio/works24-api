@@ -12,7 +12,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "basic_details",
-                "label": "Complete your full name, verified contact, and current city",
+                "label": "Confirm your full name, verified contact details, and current city so recruiters can reach you",
                 "points": 10,
             }
         )
@@ -23,7 +23,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "basic_details",
-                "label": "Add a clear profile headline (e.g., HR Executive with 3 years of experience)",
+                "label": "Add a clear role headline (e.g., Product Analyst with 3 years of experience)",
                 "points": 5,
             }
         )
@@ -34,7 +34,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "basic_details",
-                "label": "Write a short About Me summary",
+                "label": "Write a brief summary highlighting your strengths and career goals",
                 "points": 5,
             }
         )
@@ -49,7 +49,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
                 checklist.append(
                     {
                         "section_key": "work_experience",
-                        "label": "Describe your responsibilities and achievements in your latest role",
+                        "label": "Add key responsibilities and measurable wins to your latest role",
                         "points": 5,
                     }
                 )
@@ -57,11 +57,11 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
             checklist.append(
                 {
                     "section_key": "work_experience",
-                    "label": "Add at least one work experience entry",
+                    "label": "Add your work experience so recruiters can evaluate your track record",
                     "points": 25,
                 }
             )
-    else:  # FRESHER
+    else:
         has_fresher_proof = bool(profile.experiences) or bool(profile.projects)
         if has_fresher_proof:
             score += 25
@@ -69,7 +69,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
             checklist.append(
                 {
                     "section_key": "projects_internships",
-                    "label": "Add an internship or academic/personal project to showcase your hands-on skills",
+                    "label": "Add an internship, capstone, or personal project to demonstrate practical skills",
                     "points": 25,
                 }
             )
@@ -81,7 +81,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "education",
-                "label": "Add your highest educational qualification",
+                "label": "Add your degree or highest qualification to complete your academic background",
                 "points": 15,
             }
         )
@@ -95,7 +95,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "skills",
-                "label": "Add at least 3 key skills to boost AI job matching",
+                "label": "Add at least 3 core skills so AI job matching can pair you with relevant roles",
                 "points": 7,
             }
         )
@@ -103,7 +103,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "skills",
-                "label": "Add key skills relevant to your target roles",
+                "label": "Add key skills aligned with the roles you want next",
                 "points": 15,
             }
         )
@@ -116,7 +116,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "job_preferences",
-                "label": "Complete your preferred roles, work mode, locations, and availability",
+                "label": "Set your target roles, work mode, preferred cities, and notice period/availability",
                 "points": 15,
             }
         )
@@ -128,7 +128,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "cv_upload",
-                "label": "Upload your latest CV (PDF or DOCX) for instant CV quality & match review",
+                "label": "Upload your resume (PDF or DOCX) to run Works24 Pulse and 100-point profile sync",
                 "points": 7,
             }
         )
@@ -139,7 +139,7 @@ def calculate_profile_completeness(profile: CandidateProfile, user_is_verified: 
         checklist.append(
             {
                 "section_key": "links_certifications",
-                "label": "Add a LinkedIn URL, GitHub/Portfolio link, or certification",
+                "label": "Link your LinkedIn, portfolio/GitHub, or a relevant certification for extra credibility",
                 "points": 3,
             }
         )

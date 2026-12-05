@@ -17,7 +17,6 @@ from app.shared.rbac.constants import PermissionCode
 router = APIRouter(tags=["Candidate Discovery, Saved Jobs, Alerts & Visibility"])
 
 
-# --- 1. Saved Jobs (Bookmarks) ---
 @router.post("/candidate/saved-jobs/{job_id}", status_code=status.HTTP_201_CREATED)
 async def save_job_bookmark(
     job_id: UUID,
@@ -35,7 +34,9 @@ async def list_saved_jobs(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await EngagementService.list_saved_jobs_enriched(db=db, user=current_user, limit=limit, offset=offset)
+    return await EngagementService.list_saved_jobs_enriched(
+        db=db, user=current_user, limit=limit, offset=offset
+    )
 
 
 @router.delete("/candidate/saved-jobs/{job_id}", status_code=status.HTTP_200_OK)
@@ -47,7 +48,6 @@ async def remove_saved_job(
     return await EngagementService.unsave_job(db=db, user=current_user, job_id=job_id)
 
 
-# --- 2. Naukri-Style Custom Job Alerts ---
 @router.post("/candidate/job-alerts", status_code=status.HTTP_201_CREATED)
 async def create_custom_job_alert(
     payload: JobAlertCreateRequest,
@@ -72,7 +72,6 @@ async def preview_matching_jobs_for_alert(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Instant Naukri-style 'See Matching Jobs Now' feed for a configured alert."""
     return await EngagementService.preview_alert_jobs(db=db, user=current_user, alert_id=alert_id)
 
 
@@ -83,7 +82,9 @@ async def update_custom_job_alert(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await EngagementService.update_job_alert(db=db, user=current_user, alert_id=alert_id, payload=payload)
+    return await EngagementService.update_job_alert(
+        db=db, user=current_user, alert_id=alert_id, payload=payload
+    )
 
 
 @router.delete("/candidate/job-alerts/{alert_id}", status_code=status.HTTP_200_OK)
@@ -95,7 +96,6 @@ async def delete_custom_job_alert(
     return await EngagementService.delete_job_alert(db=db, user=current_user, alert_id=alert_id)
 
 
-# --- 3. Naukri Profile Visibility & Employer Blocklist ---
 @router.get("/candidate/visibility", status_code=status.HTTP_200_OK)
 async def get_candidate_visibility_settings(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),
@@ -110,10 +110,11 @@ async def update_candidate_visibility_settings(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_WRITE)),
     db: AsyncSession = Depends(get_db),
 ):
-    return await EngagementService.update_visibility_settings(db=db, user=current_user, payload=payload)
+    return await EngagementService.update_visibility_settings(
+        db=db, user=current_user, payload=payload
+    )
 
 
-# --- 4. Career Home Engagement Telemetry & Public Similar Jobs ---
 @router.get("/candidate/engagement/summary", status_code=status.HTTP_200_OK)
 async def get_candidate_career_home_summary(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),

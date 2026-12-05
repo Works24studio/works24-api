@@ -1,9 +1,11 @@
 from uuid import UUID
-from sqlalchemy import func, or_, select
+from sqlalchemy import exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.shared.models.audit import AuditLog
 from app.shared.models.candidate import CandidateProfile, CandidateSkill
+from app.shared.models.cv_analysis import CandidateCvAnalysis
 from app.shared.models.user import User
 
 
@@ -39,15 +41,22 @@ class CandidateGovernanceRepository:
 
         if search:
             term = f"%{search.strip()}%"
-            skill_subq = select(CandidateSkill.candidate_profile_id).where(
-                CandidateSkill.canonical_name.ilike(term)
+            skill_exists = exists(
+                select(CandidateSkill.id).where(
+                    CandidateSkill.candidate_profile_id == CandidateProfile.id,
+                    or_(
+                        CandidateSkill.canonical_name.ilike(term),
+                        CandidateSkill.raw_name.ilike(term),
+                    ),
+                )
             )
             filters.append(
                 or_(
                     CandidateProfile.full_name.ilike(term),
                     User.email.ilike(term),
+                    User.phone.ilike(term),
                     CandidateProfile.headline.ilike(term),
-                    CandidateProfile.id.in_(skill_subq),
+                    skill_exists,
                 )
             )
 
@@ -87,3 +96,29 @@ class CandidateGovernanceRepository:
         )
         row = (await db.execute(stmt)).first()
         return (row[0], row[1]) if row else None
+
+    @staticmethod
+    async def get_latest_cv_analysis(
+        db: AsyncSession, profile_id: UUID
+    ) -> CandidateCvAnalysis | None:
+        stmt = select(CandidateCvAnalysis).where(
+            CandidateCvAnalysis.candidate_profile_id == profile_id
+        )
+        return (await db.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def list_candidate_audit_actions(
+        db: AsyncSession, profile_id: UUID, user_id: UUID, limit: int = 20
+    ) -> list[AuditLog]:
+        stmt = (
+            select(AuditLog)
+            .where(
+                or_(
+                    AuditLog.resource_id == profile_id,
+                    AuditLog.resource_id == user_id,
+                )
+            )
+            .order_by(AuditLog.created_at.desc())
+            .limit(limit)
+        )
+        return list((await db.execute(stmt)).scalars().all())

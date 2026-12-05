@@ -1,5 +1,5 @@
 from typing import Literal
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 
 class SaveJobRequest(BaseModel):
@@ -29,6 +29,16 @@ class JobAlertCreateRequest(BaseModel):
                 seen.add(val.lower())
                 cleaned.append(val)
         return cleaned
+
+    @model_validator(mode="after")
+    def validate_exp_bounds(self) -> "JobAlertCreateRequest":
+        if (
+            self.min_experience_years is not None
+            and self.max_experience_years is not None
+            and self.min_experience_years > self.max_experience_years
+        ):
+            raise ValueError("Minimum experience years shouldn't exceed maximum experience years.")
+        return self
 
 
 class JobAlertUpdateRequest(BaseModel):
@@ -61,7 +71,14 @@ class CandidateVisibilityUpdateRequest(BaseModel):
         cleaned = []
         seen = set()
         for raw in domains:
-            d = raw.strip().lower().removeprefix("https://").removeprefix("http://").removeprefix("www.").split("/")[0]
+            d = (
+                raw.strip()
+                .lower()
+                .removeprefix("https://")
+                .removeprefix("http://")
+                .removeprefix("www.")
+                .split("/")[0]
+            )
             if "@" in d:
                 d = d.split("@", 1)[1]
             if d and "." in d and d not in seen:

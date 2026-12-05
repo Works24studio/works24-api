@@ -1,4 +1,6 @@
-from datetime import date, datetime, timezone
+from datetime import date
+import hashlib
+import json
 import re
 from uuid import UUID, uuid4
 
@@ -7,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete_pattern, cache_get_json, cache_set_json, get_redis
 from app.platform.modules.candidate.repository import CandidateRepository
 from app.platform.modules.jobs.constants import (
     DEPARTMENTS,
@@ -51,6 +54,14 @@ def _normalize_skills_list(raw_skills: list[str]) -> list[str]:
 
 class JobService:
     @staticmethod
+    async def _invalidate_job_caches(company_id: UUID | None = None) -> None:
+        await cache_delete_pattern("public:jobs:*")
+        await cache_delete_pattern("candidate:ai_match:*")
+        await cache_delete_pattern("admin:job_gov:*")
+        if company_id:
+            await cache_delete_pattern(f"employer:jobs:{company_id}:*")
+
+    @staticmethod
     def get_form_options() -> dict:
         return {
             "departments": DEPARTMENTS,
@@ -64,12 +75,14 @@ class JobService:
         }
 
     @staticmethod
-    def serialize_public_job_card(job: Job) -> dict:
+    def serialize_public_job_card(
+        job: Job,
+        is_saved: bool = False,
+        has_applied: bool = False,
+    ) -> dict:
         company = job.company
         client = job.client_company
 
-        # Agency Confidentiality Rule:
-        # If "Keep client name confidential" is selected, show "Hiring through [Agency Name]"
         if job.hiring_account_type == "RECRUITMENT_AGENCY":
             if job.is_client_confidential or not client:
                 hiring_display_name = f"Hiring through {company.name}"
@@ -92,7 +105,7 @@ class JobService:
             "is_client_confidential": job.is_client_confidential,
             "client_name_visible": client_visible,
             "company_logo_url": company.logo_url,
-            "company_verified": company.verification_status == "APPROVED",
+            "company_verified": company.verification_status in ("VERIFIED", "APPROVED"),
             "department": job.department,
             "workforce_track": job.workforce_track,
             "number_of_openings": job.number_of_openings,
@@ -112,6 +125,8 @@ class JobService:
             "application_deadline": job.application_deadline,
             "is_accepting_applications": (job.status == "PUBLISHED" and not is_expired),
             "published_at": job.published_at,
+            "is_saved": is_saved,
+            "has_applied": has_applied,
         }
 
     @staticmethod
@@ -136,6 +151,147 @@ class JobService:
         return base
 
     @staticmethod
+    async def search_public_jobs_with_user_state(
+        db: AsyncSession,
+        optional_user: User | None = None,
+        q: str | None = None,
+        location: str | None = None,
+        workplace_type: str | None = None,
+        experience_range: str | None = None,
+        department: str | None = None,
+        employment_type: str | None = None,
+        min_salary_lpa: float | None = None,
+        limit: int = 25,
+        offset: int = 0,
+    ) -> dict:
+        filter_fingerprint = hashlib.sha256(
+            json.dumps(
+                {
+                    "q": (q or "").strip().lower(),
+                    "location": (location or "").strip().lower(),
+                    "workplace_type": workplace_type,
+                    "experience_range": experience_range,
+                    "department": department,
+                    "employment_type": employment_type,
+                    "min_salary_lpa": min_salary_lpa,
+                    "limit": limit,
+                    "offset": offset,
+                },
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()[:24]
+        cache_key = f"public:jobs:search:{filter_fingerprint}"
+
+        cached = await cache_get_json(cache_key)
+        if cached is None:
+            jobs, total = await JobRepository.search_public_published_jobs(
+                db=db,
+                q=q,
+                location=location,
+                workplace_type=workplace_type,
+                experience_range=experience_range,
+                department=department,
+                employment_type=employment_type,
+                min_salary_lpa=min_salary_lpa,
+                limit=limit,
+                offset=offset,
+            )
+            cached = {
+                "total": total,
+                "limit": limit,
+                "offset": offset,
+                "items": [JobService.serialize_public_job_card(j) for j in jobs],
+            }
+            await cache_set_json(cache_key, cached, ttl_seconds=45)
+
+        items = [dict(item) for item in cached["items"]]
+        if optional_user and items:
+            profile = await CandidateRepository.get_profile_by_user_id(db, optional_user.id)
+            if profile:
+                job_ids = [UUID(str(item["id"])) for item in items]
+                saved_ids, applied_ids = await JobRepository.get_candidate_job_flags(
+                    db=db, candidate_profile_id=profile.id, job_ids=job_ids
+                )
+                saved_strs = {str(jid) for jid in saved_ids}
+                applied_strs = {str(jid) for jid in applied_ids}
+                for item in items:
+                    jid_str = str(item["id"])
+                    item["is_saved"] = jid_str in saved_strs
+                    item["has_applied"] = jid_str in applied_strs
+
+        return {
+            "total": cached["total"],
+            "limit": cached["limit"],
+            "offset": cached["offset"],
+            "items": items,
+        }
+
+    @staticmethod
+    async def get_public_job_detail_hydrated(
+        db: AsyncSession,
+        job_id: UUID,
+        optional_user: User | None = None,
+    ) -> dict:
+        job = await JobRepository.get_public_job_by_id(db, job_id)
+        if not job:
+            raise ResourceNotFoundError("This job isn't available anymore or may have closed.")
+
+        # Non-blocking Redis view counter increment (avoids DB write locks on every GET)
+        buffered_views = 0
+        try:
+            r = get_redis()
+            buffered_views = int(await r.incr(f"job:views:{job.id}"))
+        except Exception:
+            buffered_views = 0
+
+        is_saved = False
+        has_applied = False
+        profile = None
+        if optional_user:
+            profile = await CandidateRepository.get_profile_by_user_id(db, optional_user.id)
+            if profile:
+                saved_ids, applied_ids = await JobRepository.get_candidate_job_flags(
+                    db=db, candidate_profile_id=profile.id, job_ids=[job.id]
+                )
+                is_saved = job.id in saved_ids
+                has_applied = job.id in applied_ids
+
+        detail = JobService.serialize_public_job_card(
+            job, is_saved=is_saved, has_applied=has_applied
+        )
+        detail.update(
+            {
+                "job_description": job.job_description,
+                "required_languages": job.required_languages or [],
+                "industry_experience": job.industry_experience or [],
+                "travel_required": job.travel_required,
+                "views_count": (job.views_count or 0) + buffered_views,
+            }
+        )
+
+        if optional_user:
+            if profile:
+                detail["skill_gap"] = compute_skill_gap(profile, job)
+                detail["guest_cta"] = None
+            else:
+                detail["skill_gap"] = {
+                    "auth_required": False,
+                    "summary_copy": "Complete your job seeker profile to see how your skills compare.",
+                }
+                detail["guest_cta"] = None
+        else:
+            detail["skill_gap"] = {
+                "auth_required": True,
+                "summary_copy": "Sign in as a job seeker to see which skills you already match and what to highlight.",
+            }
+            detail["guest_cta"] = {
+                "login_to_apply": "/login?intent=apply",
+                "login_for_skill_gap": "/login?intent=skill_gap",
+            }
+
+        return detail
+
+    @staticmethod
     async def add_agency_client_company(
         db: AsyncSession,
         company_id: UUID,
@@ -144,10 +300,10 @@ class JobService:
     ) -> dict:
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
-            raise ResourceNotFoundError("Hiring organisation not found.")
+            raise ResourceNotFoundError("We couldn't find your hiring workspace.")
         if company.account_type != "RECRUITMENT_AGENCY":
             raise Works24Exception(
-                message="Only Recruitment Agency accounts can add client companies.",
+                message="Client company management is available for Recruitment Agency accounts.",
                 status_code=400,
                 code="NOT_RECRUITMENT_AGENCY",
             )
@@ -189,12 +345,12 @@ class JobService:
     ) -> dict:
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
-            raise ResourceNotFoundError("Company not found.")
+            raise ResourceNotFoundError("We couldn't find your company workspace.")
 
         if job_id:
             job = await JobRepository.get_employer_job(db, job_id, company.id)
             if not job:
-                raise ResourceNotFoundError("Draft job not found.")
+                raise ResourceNotFoundError("We couldn't find that job draft.")
         else:
             job = Job(
                 company_id=company.id,
@@ -231,9 +387,10 @@ class JobService:
         job.status = "DRAFT"
 
         await db.commit()
+        await JobService._invalidate_job_caches(company.id)
         refreshed = await JobRepository.get_employer_job(db, job.id, company.id)
         return {
-            "message": "Job draft saved. You can finish and publish it later.",
+            "message": "Your job draft is saved—finish and publish whenever you're ready.",
             "job": JobService.serialize_employer_job(refreshed),
         }
 
@@ -243,29 +400,23 @@ class JobService:
         company_id: UUID,
         payload: JobPublishRequest,
     ) -> dict:
-        """Preview Job: renders exact candidate-facing listing card before submission."""
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
-            raise ResourceNotFoundError("Company not found.")
+            raise ResourceNotFoundError("We couldn't find your company workspace.")
 
         client = None
         if company.account_type == "RECRUITMENT_AGENCY":
             if not payload.client_company_id:
                 raise Works24Exception(
-                    message="Recruitment Agencies must select or add a Client Company.",
+                    message="Please choose or add a client company before previewing a client vacancy.",
                     status_code=400,
                     code="CLIENT_COMPANY_REQUIRED",
                 )
-            client = (
-                await db.execute(
-                    select(AgencyClientCompany).where(
-                        AgencyClientCompany.id == payload.client_company_id,
-                        AgencyClientCompany.agency_company_id == company.id,
-                    )
-                )
-            ).scalar_one_or_none()
+            client = await JobRepository.get_active_agency_client(
+                db=db, client_id=payload.client_company_id, agency_company_id=company.id
+            )
             if not client:
-                raise ResourceNotFoundError("Selected client company does not belong to your agency.")
+                raise ResourceNotFoundError("We couldn't find that active client company in your agency registry.")
 
         temp_job = Job(
             id=uuid4(),
@@ -309,30 +460,25 @@ class JobService:
     ) -> dict:
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
-            raise ResourceNotFoundError("Company not found.")
+            raise ResourceNotFoundError("We couldn't find your company workspace.")
 
         if company.account_type == "RECRUITMENT_AGENCY":
             if not payload.client_company_id:
                 raise Works24Exception(
-                    message="Recruitment Agencies must select or add a Client Company before publishing.",
+                    message="Please choose or add a client company before submitting this vacancy.",
                     status_code=400,
                     code="CLIENT_COMPANY_REQUIRED",
                 )
-            client = (
-                await db.execute(
-                    select(AgencyClientCompany).where(
-                        AgencyClientCompany.id == payload.client_company_id,
-                        AgencyClientCompany.agency_company_id == company.id,
-                    )
-                )
-            ).scalar_one_or_none()
+            client = await JobRepository.get_active_agency_client(
+                db=db, client_id=payload.client_company_id, agency_company_id=company.id
+            )
             if not client:
-                raise ResourceNotFoundError("Selected client company does not belong to your agency.")
+                raise ResourceNotFoundError("We couldn't find that active client company in your agency registry.")
 
         if job_id:
             job = await JobRepository.get_employer_job(db, job_id, company.id)
             if not job:
-                raise ResourceNotFoundError("Job not found.")
+                raise ResourceNotFoundError("We couldn't find that job posting.")
         else:
             job = Job(
                 company_id=company.id,
@@ -367,7 +513,6 @@ class JobService:
         job.work_shift = payload.work_shift
         job.benefits_and_perks = payload.benefits_and_perks
 
-        # Submitted jobs enter Super Admin review queue for activation & quality moderation
         job.status = "PENDING_REVIEW"
         job.moderation_notes = None
 
@@ -380,9 +525,10 @@ class JobService:
             resource_id=job.id,
         )
         await db.commit()
+        await JobService._invalidate_job_caches(company.id)
         refreshed = await JobRepository.get_employer_job(db, job.id, company.id)
         return {
-            "message": "Job submitted for Super Admin review and activation.",
+            "message": "Your job has been submitted for review and will go live once approved.",
             "job": JobService.serialize_employer_job(refreshed),
         }
 
@@ -396,10 +542,10 @@ class JobService:
     ) -> dict:
         job = await JobRepository.get_employer_job(db, job_id, company_id)
         if not job:
-            raise ResourceNotFoundError("Job not found.")
+            raise ResourceNotFoundError("We couldn't find that job posting.")
         if job.status not in ("PUBLISHED", "PAUSED"):
             raise Works24Exception(
-                message=f"Cannot change status to {payload.status} while job is {job.status}.",
+                message=f"You can only pause, resume, or close a job after it's published (current status: {job.status.replace('_', ' ').lower()}).",
                 status_code=400,
                 code="INVALID_JOB_STATUS_TRANSITION",
             )
@@ -412,6 +558,7 @@ class JobService:
             resource_id=job.id,
         )
         await db.commit()
+        await JobService._invalidate_job_caches(company_id)
         return JobService.serialize_employer_job(job)
 
     @staticmethod
@@ -422,13 +569,22 @@ class JobService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("Please set up your job seeker profile to unlock AI-matched roles.")
 
         jobs, _ = await JobRepository.search_public_published_jobs(db=db, limit=100, offset=0)
+        job_ids = [j.id for j in jobs]
+        saved_ids, applied_ids = await JobRepository.get_candidate_job_flags(
+            db=db, candidate_profile_id=profile.id, job_ids=job_ids
+        )
+
         scored_items: list[dict] = []
         for job in jobs:
             fit = score_job_for_candidate(profile, job)
-            card = JobService.serialize_public_job_card(job)
+            card = JobService.serialize_public_job_card(
+                job,
+                is_saved=job.id in saved_ids,
+                has_applied=job.id in applied_ids,
+            )
             card["ai_match"] = fit
             scored_items.append(card)
 
@@ -446,7 +602,7 @@ class JobService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("Please set up your job seeker profile to manage job alerts.")
 
         stmt = select(CandidateJobAlertPreference).where(
             CandidateJobAlertPreference.candidate_profile_id == profile.id

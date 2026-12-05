@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+from uuid import UUID
 import httpx
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -7,33 +9,70 @@ from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.core.storage import generate_signed_cv_url
 from app.platform.modules.candidate.repository import CandidateRepository
 from app.platform.modules.candidate.service import CandidateService
-from app.platform.modules.cv_intelligence.parser import compute_bytes_sha256, extract_and_parse_cv
+from app.platform.modules.cv_intelligence.parser import (
+    _enrich_with_openai_if_available,
+    compute_bytes_sha256,
+    extract_and_parse_cv,
+)
 from app.platform.modules.cv_intelligence.quality_scorer import score_cv_quality
+from app.platform.modules.cv_intelligence.report_generator import build_pulse_audit_pdf
 from app.platform.modules.cv_intelligence.schemas import CvSyncApplyRequest
 from app.platform.modules.cv_intelligence.sync_engine import compute_cv_profile_sync
 from app.shared.intelligence.normalizers import normalize_skill_tag
 from app.shared.models.candidate import CandidateEducation, CandidateExperience, CandidateSkill
 from app.shared.models.cv_analysis import CandidateCvAnalysis
+from app.shared.models.job import Job
 from app.shared.models.user import User
 
 
 class CvQualityService:
     @staticmethod
+    async def _build_tailoring_contexts(
+        db: AsyncSession,
+        profile,
+        job_id: UUID | None = None,
+    ) -> tuple[dict, dict, str | None]:
+        profile_ctx = {
+            "total_experience_months": profile.total_experience_months,
+            "preferred_job_roles": profile.preferred_job_roles or [],
+            "linkedin_url": profile.linkedin_url,
+            "target_skills": [s.canonical_name for s in (profile.skills or [])],
+        }
+        job_ctx: dict = {}
+        tailored_title: str | None = None
+
+        if job_id:
+            job = (await db.execute(select(Job).where(Job.id == job_id))).scalar_one_or_none()
+            if job:
+                tailored_title = job.title
+                job_ctx = {
+                    "title": job.title,
+                    "target_skills": job.target_skills or [],
+                    "experience_band": job.experience_band,
+                }
+        return profile_ctx, job_ctx, tailored_title
+
+    @staticmethod
     async def evaluate_cv_quality(
         db: AsyncSession,
         user: User,
         force_reparse: bool = False,
+        job_id: UUID | None = None,
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile. Please complete basic setup first.")
 
         if not profile.cv_public_id:
             raise Works24Exception(
-                message="Please upload a CV (PDF or DOCX) first to check your CV Quality Score.",
+                message="Please upload your resume (PDF or DOCX) first to launch Works24 Pulse.",
                 status_code=400,
                 code="CV_NOT_UPLOADED",
             )
+
+        profile_ctx, job_ctx, tailored_title = await CvQualityService._build_tailoring_contexts(
+            db, profile, job_id
+        )
 
         stmt = select(CandidateCvAnalysis).where(
             CandidateCvAnalysis.candidate_profile_id == profile.id
@@ -46,20 +85,23 @@ class CvQualityService:
             and not force_reparse
             and analysis.cv_public_id == profile.cv_public_id
             and analysis.parsed_cv_json
-            and analysis.quality_report_json
+            and "ats_parse_rate" in analysis.parsed_cv_json
         ):
             report = score_cv_quality(
                 parsed_cv=analysis.parsed_cv_json,
                 experience_mode=profile.experience_mode,
+                profile_context=profile_ctx,
+                target_job_context=job_ctx,
             )
             cv_filename = profile.cv_filename
             cv_sha256 = analysis.cv_sha256
+            now_utc = datetime.now(timezone.utc)
 
             profile.cv_quality_score = report["total_score"]
             analysis.quality_score = report["total_score"]
             analysis.quality_report_json = report
+            analysis.analyzed_at = now_utc
             await db.commit()
-            await db.refresh(analysis)
 
             return {
                 "has_cv": True,
@@ -67,34 +109,55 @@ class CvQualityService:
                 "cv_sha256": cv_sha256,
                 "cached_hit": True,
                 "quality_score": report["total_score"],
+                "overall_score_100": report["overall_score_100"],
                 "display_score": report.get("display_score"),
                 "max_score": 10.0,
+                "ats_parse_rate": report.get("ats_parse_rate", 0),
+                "detected_persona": report.get("detected_persona", "MID_LEVEL_IC"),
+                "peer_benchmark": report.get("peer_benchmark"),
+                "tailored_for_job_title": tailored_title,
                 "is_readable": report.get("is_readable", True),
                 "headline_feedback": report["headline_feedback"],
                 "breakdown": report["breakdown"],
+                "pillars": report.get("pillars", []),
+                "bullet_rewrites": report.get("bullet_rewrites", []),
                 "improvement_tips": report["improvement_tips"],
                 "strengths": report["strengths"],
-                "analyzed_at": analysis.analyzed_at,
+                "analyzed_at": now_utc,
             }
 
-        # Download private CV via time-limited signed Cloudinary URL
-        signed_url = generate_signed_cv_url(profile.cv_public_id, expires_in_seconds=300)
+        file_ext = (profile.cv_filename or "").rsplit(".", 1)[-1].lower() if profile.cv_filename else "pdf"
+        cv_filename = profile.cv_filename
+
+        signed_url = generate_signed_cv_url(
+            profile.cv_public_id,
+            expires_in_seconds=300,
+            file_ext=file_ext,
+        )
         async with httpx.AsyncClient(timeout=20.0, follow_redirects=True) as client:
             resp = await client.get(signed_url)
             if resp.status_code != 200:
                 raise Works24Exception(
-                    message="Unable to fetch uploaded CV from storage for analysis.",
+                    message="We couldn't retrieve your resume file from storage right now. Please try again.",
                     status_code=502,
                     code="CV_STORAGE_FETCH_FAILED",
                 )
             cv_bytes = resp.content
 
         sha256_hash = compute_bytes_sha256(cv_bytes)
-        file_ext = (profile.cv_filename or "").rsplit(".", 1)[-1].lower() if profile.cv_filename else "pdf"
-        cv_filename = profile.cv_filename
+        parsed_cv = extract_and_parse_cv(cv_bytes, file_ext=file_ext, filename=cv_filename)
+        if parsed_cv.get("is_readable"):
+            parsed_cv = await _enrich_with_openai_if_available(
+                parsed_cv.get("raw_text_preview", ""), parsed_cv
+            )
 
-        parsed_cv = extract_and_parse_cv(cv_bytes, file_ext=file_ext)
-        report = score_cv_quality(parsed_cv=parsed_cv, experience_mode=profile.experience_mode)
+        report = score_cv_quality(
+            parsed_cv=parsed_cv,
+            experience_mode=profile.experience_mode,
+            profile_context=profile_ctx,
+            target_job_context=job_ctx,
+        )
+        now_utc = datetime.now(timezone.utc)
 
         if not analysis:
             analysis = CandidateCvAnalysis(
@@ -107,6 +170,7 @@ class CvQualityService:
                 parsed_cv_json=parsed_cv,
                 quality_score=report["total_score"],
                 quality_report_json=report,
+                analyzed_at=now_utc,
             )
             db.add(analysis)
         else:
@@ -118,6 +182,7 @@ class CvQualityService:
             analysis.parsed_cv_json = parsed_cv
             analysis.quality_score = report["total_score"]
             analysis.quality_report_json = report
+            analysis.analyzed_at = now_utc
 
         profile.cv_quality_score = report["total_score"]
 
@@ -129,23 +194,57 @@ class CvQualityService:
             resource_id=profile.id,
         )
         await db.commit()
-        await db.refresh(analysis)
 
         return {
             "has_cv": True,
             "cv_filename": cv_filename,
-            "cv_sha256": analysis.cv_sha256,
+            "cv_sha256": sha256_hash,
             "cached_hit": False,
             "quality_score": report["total_score"],
+            "overall_score_100": report["overall_score_100"],
             "display_score": report.get("display_score"),
             "max_score": 10.0,
+            "ats_parse_rate": report.get("ats_parse_rate", 0),
+            "detected_persona": report.get("detected_persona", "MID_LEVEL_IC"),
+            "peer_benchmark": report.get("peer_benchmark"),
+            "tailored_for_job_title": tailored_title,
             "is_readable": report.get("is_readable", True),
             "headline_feedback": report["headline_feedback"],
             "breakdown": report["breakdown"],
+            "pillars": report.get("pillars", []),
+            "bullet_rewrites": report.get("bullet_rewrites", []),
             "improvement_tips": report["improvement_tips"],
             "strengths": report["strengths"],
-            "analyzed_at": analysis.analyzed_at,
+            "analyzed_at": now_utc,
         }
+
+    @staticmethod
+    async def generate_downloadable_report(
+        db: AsyncSession,
+        user: User,
+        job_id: UUID | None = None,
+    ) -> tuple[bytes, str, dict]:
+        quality_res = await CvQualityService.evaluate_cv_quality(
+            db=db, user=user, force_reparse=False, job_id=job_id
+        )
+        profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        stmt = select(CandidateCvAnalysis).where(CandidateCvAnalysis.candidate_profile_id == profile.id)
+        analysis = (await db.execute(stmt)).scalar_one()
+
+        sync_report = compute_cv_profile_sync(
+            profile=profile,
+            user=user,
+            parsed_cv=analysis.parsed_cv_json,
+        )
+        pdf_bytes = build_pulse_audit_pdf(
+            candidate_name=profile.full_name or "Candidate",
+            cv_filename=profile.cv_filename or "Resume.pdf",
+            quality_report=quality_res,
+            sync_report=sync_report,
+        )
+        safe_name = "".join(c if c.isalnum() else "_" for c in (profile.full_name or "Candidate")).strip("_")
+        download_filename = f"Works24_Pulse_Report_{safe_name or 'Candidate'}.pdf"
+        return pdf_bytes, download_filename, {"quality": quality_res, "sync": sync_report}
 
 
 class CvSyncService:
@@ -153,7 +252,6 @@ class CvSyncService:
     async def get_sync_comparison(db: AsyncSession, user: User) -> dict:
         quality_res = await CvQualityService.evaluate_cv_quality(db=db, user=user, force_reparse=False)
 
-        # Re-hydrate profile with eager-loaded experiences, educations & skills after commit
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         cv_filename = profile.cv_filename
 
@@ -173,6 +271,7 @@ class CvSyncService:
             "cv_filename": cv_filename,
             "quality_summary": {
                 "quality_score": quality_res["quality_score"],
+                "overall_score_100": quality_res["overall_score_100"],
                 "display_score": quality_res["display_score"],
                 "headline_feedback": quality_res["headline_feedback"],
             },
@@ -188,7 +287,7 @@ class CvSyncService:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile or not profile.cv_public_id:
             raise Works24Exception(
-                message="Upload a CV before applying CV sync updates.",
+                message="Please upload your resume before applying CV sync updates.",
                 status_code=400,
                 code="CV_NOT_UPLOADED",
             )
@@ -205,13 +304,11 @@ class CvSyncService:
         cv_exps = parsed_cv.get("experiences", [])
         cv_edus = parsed_cv.get("educations", [])
 
-        # 1. Full Name update
         name_block = sync_report.get("fields", {}).get("full_name", {})
         if (payload.accept_all_cv_updates and name_block.get("status") in ("CONFLICT", "NEW_IN_CV")) or payload.use_cv_full_name:
             if name_block.get("cv_value"):
                 profile.full_name = name_block["cv_value"].strip()
 
-        # 2. Experience updates (preserves MISSING_IN_CV records intact)
         if payload.accept_all_cv_updates:
             for card in sync_report.get("experiences", []):
                 if card["status"] == "CONFLICT" and card.get("profile_experience_id") and card.get("cv_value"):
@@ -276,7 +373,6 @@ class CvSyncService:
                         )
                     )
 
-        # 3. Education updates
         if payload.accept_all_cv_updates:
             for card in sync_report.get("educations", []):
                 if card["status"] == "CONFLICT" and card.get("profile_education_id") and card.get("cv_value"):
@@ -321,7 +417,6 @@ class CvSyncService:
                         )
                     )
 
-        # 4. Skills updates (deduplicated canonical tags)
         skills_to_add = (
             sync_report.get("skills", {}).get("new_in_cv", [])
             if payload.accept_all_cv_updates
@@ -336,13 +431,11 @@ class CvSyncService:
                     CandidateSkill(raw_name=raw_sk.strip(), canonical_name=canon, is_pinned=False)
                 )
 
-        # 5. Recalculate Profile Completeness, Total Tenure & Re-run Sync Score
         CandidateService._recalculate_metrics(profile, user)
         updated_sync = compute_cv_profile_sync(profile=profile, user=user, parsed_cv=parsed_cv)
         analysis.sync_report_json = updated_sync
         profile.cv_match_score = updated_sync.get("match_percentage")
 
-        # Capture scalar values before commit expires ORM objects
         completeness_score = profile.completeness_score
         total_experience_months = profile.total_experience_months
         cv_quality_score = float(profile.cv_quality_score) if profile.cv_quality_score is not None else None
@@ -358,7 +451,7 @@ class CvSyncService:
         await db.commit()
 
         return {
-            "message": "Selected CV updates saved to your Works24 profile.",
+            "message": "Your selected resume updates are now live on your Works24 profile.",
             "completeness_score": completeness_score,
             "total_experience_months": total_experience_months,
             "cv_quality_score": cv_quality_score,

@@ -11,7 +11,7 @@ logger = logging.getLogger(__name__)
     name="app.worker.tasks.email_tasks.deliver_transactional_email",
     bind=True,
     max_retries=3,
-    rate_limit="30/m",  # Protects Resend API quota from traffic spikes
+    rate_limit="30/m",
     acks_late=True,
 )
 def deliver_transactional_email(self, to_email: str, subject: str, html_body: str) -> dict:
@@ -43,16 +43,22 @@ def deliver_transactional_email(self, to_email: str, subject: str, html_body: st
             if resp.status_code in (429, 500, 502, 503, 504):
                 raise RuntimeError(f"Transient Resend HTTP {resp.status_code}: {resp.text[:200]}")
             if resp.status_code >= 400:
-                logger.error("Permanent Resend failure (%s) to %s: %s", resp.status_code, to_email, resp.text[:300])
+                logger.error(
+                    "Permanent Resend failure (%s) to %s: %s",
+                    resp.status_code,
+                    to_email,
+                    resp.text[:300],
+                )
                 return {"status": "failed_permanent", "code": resp.status_code}
 
             return {"status": "sent", "to": to_email, "resend_id": resp.json().get("id")}
     except Exception as exc:
-        countdown = 10 * (6 ** self.request.retries)  # 10s -> 60s -> 360s
+        countdown = 10 * (6 ** self.request.retries)
         logger.warning(
-            "Retrying email to %s (attempt %s/3) in %ss: %s",
+            "Retrying email to %s (attempt %s/%s) in %ss: %s",
             to_email,
             self.request.retries + 1,
+            self.max_retries,
             countdown,
             exc,
         )

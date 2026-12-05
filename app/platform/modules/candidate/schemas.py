@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -30,7 +30,7 @@ class ExperienceItemSchema(BaseModel):
     @classmethod
     def check_emp_type(cls, v: str) -> str:
         if v not in EMPLOYMENT_TYPES:
-            raise ValueError(f"employment_type must be one of {EMPLOYMENT_TYPES}")
+            raise ValueError("Please choose a valid employment type (such as Full Time, Internship, or Contract).")
         return v
 
     @model_validator(mode="after")
@@ -40,9 +40,9 @@ class ExperienceItemSchema(BaseModel):
             self.end_year = None
         else:
             if self.end_month is None or self.end_year is None:
-                raise ValueError("End month and year are required unless 'I currently work here' is selected.")
+                raise ValueError("Please add an end month and year, or mark this role as currently active.")
             if (self.end_year, self.end_month) < (self.start_year, self.start_month):
-                raise ValueError("End date cannot be earlier than start date.")
+                raise ValueError("End date shouldn't be earlier than the start date for this role.")
         return self
 
 
@@ -82,7 +82,6 @@ class CertificationItemSchema(BaseModel):
 
 
 class CandidateProfileDraftRequest(BaseModel):
-    """Save as Draft: works even if required fields are blank."""
     experience_mode: Literal["FRESHER", "EXPERIENCED"] | None = None
     current_employment_status: str | None = None
 
@@ -114,7 +113,6 @@ class CandidateProfileDraftRequest(BaseModel):
 
 
 class CandidateProfileSubmitRequest(BaseModel):
-    """Create Profile / Save Profile: enforces all required (*) fields."""
     experience_mode: Literal["FRESHER", "EXPERIENCED"]
     current_employment_status: str | None = None
 
@@ -149,39 +147,39 @@ class CandidateProfileSubmitRequest(BaseModel):
     @classmethod
     def check_emp_status(cls, v: str | None) -> str | None:
         if v is not None and v not in CURRENT_EMPLOYMENT_STATUSES:
-            raise ValueError(f"current_employment_status must be one of {CURRENT_EMPLOYMENT_STATUSES}")
+            raise ValueError("Please choose a valid current status.")
         return v
 
     @field_validator("work_mode")
     @classmethod
     def check_work_mode(cls, v: str | None) -> str | None:
         if v is not None and v not in WORK_MODES:
-            raise ValueError(f"work_mode must be one of {WORK_MODES}")
+            raise ValueError("Please choose On-Site, Hybrid, or Remote for your work mode.")
         return v
 
     @field_validator("availability_type")
     @classmethod
     def check_availability(cls, v: str | None) -> str | None:
         if v is not None and v not in AVAILABILITY_TYPES:
-            raise ValueError(f"availability_type must be one of {AVAILABILITY_TYPES}")
+            raise ValueError("Please select how soon you can join or your notice period.")
         return v
 
     @model_validator(mode="after")
     def check_business_rules(self) -> "CandidateProfileSubmitRequest":
         if not self.accepted_terms_and_privacy:
-            raise ValueError("You must accept the Terms of Use and Privacy Policy.")
+            raise ValueError("Please accept the Terms of Use and Privacy Policy to activate your profile.")
 
         if self.experience_mode == "EXPERIENCED" and len(self.experiences) < 1:
-            raise ValueError("Experienced candidates must add at least one work experience entry.")
+            raise ValueError("Please add at least one work experience entry, or switch to Fresher mode.")
 
         if self.work_mode != "REMOTE" and len(self.preferred_work_locations) < 1:
-            raise ValueError("Preferred Work Locations is required unless Work Mode is set to Remote.")
+            raise ValueError("Please add at least one preferred city, or choose Remote work mode.")
 
         if (
             self.expected_annual_ctc_min is not None
             and self.expected_annual_ctc_max is not None
             and self.expected_annual_ctc_min > self.expected_annual_ctc_max
         ):
-            raise ValueError("Minimum expected annual pay cannot exceed maximum expected annual pay.")
+            raise ValueError("Minimum expected pay shouldn't be higher than maximum expected pay.")
 
         return self

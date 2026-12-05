@@ -4,8 +4,9 @@ from typing import Sequence
 
 def calculate_merged_experience_months(experiences: Sequence) -> int:
     """
-    Computes total work experience in months from saved employment dates,
-    merging overlapping intervals so concurrent/overlapping jobs are counted once.
+    Computes total work experience in months from employment dates,
+    safely handling year-only entries (month=None) and merging overlapping
+    intervals so concurrent roles or internships are counted once.
     """
     if not experiences:
         return 0
@@ -15,11 +16,27 @@ def calculate_merged_experience_months(experiences: Sequence) -> int:
 
     intervals: list[tuple[int, int]] = []
     for exp in experiences:
-        start_abs = exp.start_year * 12 + exp.start_month
-        if exp.is_current or exp.end_year is None or exp.end_month is None:
+        start_year = getattr(exp, "start_year", None) if not isinstance(exp, dict) else exp.get("start_year")
+        if not start_year:
+            continue
+
+        raw_start_month = (
+            getattr(exp, "start_month", None) if not isinstance(exp, dict) else exp.get("start_month")
+        )
+        start_month = int(raw_start_month) if raw_start_month else 1
+        start_abs = int(start_year) * 12 + max(1, min(12, start_month))
+
+        is_current = bool(
+            getattr(exp, "is_current", False) if not isinstance(exp, dict) else exp.get("is_current", False)
+        )
+        end_year = getattr(exp, "end_year", None) if not isinstance(exp, dict) else exp.get("end_year")
+        end_month = getattr(exp, "end_month", None) if not isinstance(exp, dict) else exp.get("end_month")
+
+        if is_current or end_year is None:
             end_abs = current_abs_month
         else:
-            end_abs = exp.end_year * 12 + exp.end_month
+            resolved_end_month = int(end_month) if end_month else 12
+            end_abs = int(end_year) * 12 + max(1, min(12, resolved_end_month))
 
         if end_abs >= start_abs:
             intervals.append((start_abs, end_abs))
@@ -37,7 +54,6 @@ def calculate_merged_experience_months(experiences: Sequence) -> int:
         else:
             merged.append([start, end])
 
-    # Inclusive month span (e.g., Jan 2024 to Jan 2024 = 1 month)
     total_months = sum((end - start + 1) for start, end in merged)
     return max(0, total_months)
 
@@ -48,7 +64,7 @@ def format_tenure_label(total_months: int) -> str:
     years, months = divmod(total_months, 12)
     parts: list[str] = []
     if years:
-        parts.append(f"{years} year{'s' if years != 1 else ''}")
+        parts.append(f"{years} {'year' if years == 1 else 'years'}")
     if months:
-        parts.append(f"{months} month{'s' if months != 1 else ''}")
+        parts.append(f"{months} {'month' if months == 1 else 'months'}")
     return " and ".join(parts)

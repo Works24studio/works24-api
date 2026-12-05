@@ -3,19 +3,27 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.redis import cache_get_json, cache_set_json
+from app.shared.models.application import JobApplication
 from app.shared.models.company import Company
-from app.shared.models.job import AgencyClientCompany, Job
+from app.shared.models.job import Job
 from app.shared.models.user import User
+
+JOB_GOV_TELEMETRY_KEY = "admin:job_gov:telemetry"
 
 
 class AdminJobModerationRepository:
     @staticmethod
     async def get_telemetry(db: AsyncSession) -> dict:
+        cached = await cache_get_json(JOB_GOV_TELEMETRY_KEY)
+        if cached is not None:
+            return cached
+
         rows = (
             await db.execute(select(Job.status, func.count(Job.id)).group_by(Job.status))
         ).all()
         counts = {status_val: cnt for status_val, cnt in rows}
-        return {
+        payload = {
             "pending_review_count": counts.get("PENDING_REVIEW", 0),
             "published_live_count": counts.get("PUBLISHED", 0),
             "draft_count": counts.get("DRAFT", 0),
@@ -23,6 +31,8 @@ class AdminJobModerationRepository:
             "paused_or_closed_count": counts.get("PAUSED", 0) + counts.get("CLOSED", 0),
             "suspended_count": counts.get("SUSPENDED", 0),
         }
+        await cache_set_json(JOB_GOV_TELEMETRY_KEY, payload, ttl_seconds=45)
+        return payload
 
     @staticmethod
     async def list_jobs(
@@ -82,3 +92,32 @@ class AdminJobModerationRepository:
         )
         row = (await db.execute(stmt)).first()
         return (row[0], row[1]) if row else None
+
+    @staticmethod
+    async def get_job_ats_pipeline_snapshot(db: AsyncSession, job_id: UUID) -> dict:
+        rows = (
+            await db.execute(
+                select(JobApplication.status, func.count(JobApplication.id))
+                .where(JobApplication.job_id == job_id)
+                .group_by(JobApplication.status)
+            )
+        ).all()
+        counts = {st: cnt for st, cnt in rows}
+        avg_match = (
+            await db.execute(
+                select(func.avg(JobApplication.ai_match_score)).where(JobApplication.job_id == job_id)
+            )
+        ).scalar_one()
+
+        return {
+            "total_applications": sum(counts.values()),
+            "applied_count": counts.get("APPLIED", 0),
+            "viewed_count": counts.get("VIEWED", 0),
+            "shortlisted_count": counts.get("SHORTLISTED", 0),
+            "interview_scheduled_count": counts.get("INTERVIEW_SCHEDULED", 0),
+            "offered_count": counts.get("OFFERED", 0),
+            "hired_count": counts.get("HIRED", 0),
+            "rejected_count": counts.get("REJECTED", 0),
+            "withdrawn_count": counts.get("WITHDRAWN", 0),
+            "average_ai_match_score": round(float(avg_match), 1) if avg_match is not None else None,
+        }

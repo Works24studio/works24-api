@@ -5,6 +5,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete_pattern, cache_get_json, cache_set_json
 from app.platform.modules.candidate.repository import CandidateRepository
 from app.platform.modules.engagement.repository import EngagementRepository
 from app.platform.modules.engagement.schemas import (
@@ -26,22 +27,24 @@ MAX_ALERTS_PER_CANDIDATE = 5
 
 class EngagementService:
     @staticmethod
+    async def _invalidate_candidate_engagement_cache(profile_id: UUID) -> None:
+        await cache_delete_pattern(f"candidate:engagement:{profile_id}*")
+        await cache_delete_pattern(f"candidate:home:{profile_id}*")
+        await cache_delete_pattern(f"candidate:ai_match:{profile_id}*")
+
+    @staticmethod
     async def save_job(
         db: AsyncSession, user: User, job_id: UUID, payload: SaveJobRequest
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Complete your Job Seeker profile first.")
-
-        job = await JobRepository.get_public_job_by_id(db, job_id)
-        if not job:
-            raise ResourceNotFoundError("Job posting not found or no longer active.")
+            raise ResourceNotFoundError("Please set up your job seeker profile before saving jobs.")
 
         existing = (
             await db.execute(
                 select(SavedJob).where(
                     SavedJob.candidate_profile_id == profile.id,
-                    SavedJob.job_id == job.id,
+                    SavedJob.job_id == job_id,
                 )
             )
         ).scalar_one_or_none()
@@ -50,7 +53,16 @@ class EngagementService:
             if payload.personal_note is not None:
                 existing.personal_note = payload.personal_note.strip() or None
             await db.commit()
-            return {"message": "Saved job updated.", "saved_job_id": existing.id, "job_id": job.id}
+            await EngagementService._invalidate_candidate_engagement_cache(profile.id)
+            return {
+                "message": "Your note for this saved job has been updated.",
+                "saved_job_id": existing.id,
+                "job_id": job_id,
+            }
+
+        job = await JobRepository.get_public_job_by_id(db, job_id)
+        if not job:
+            raise ResourceNotFoundError("This job isn't active right now or may have closed.")
 
         bookmark = SavedJob(
             candidate_profile_id=profile.id,
@@ -59,13 +71,18 @@ class EngagementService:
         )
         db.add(bookmark)
         await db.commit()
-        return {"message": "Job saved to your bookmarks.", "saved_job_id": bookmark.id, "job_id": job.id}
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
+        return {
+            "message": "Saved to your bookmarked jobs.",
+            "saved_job_id": bookmark.id,
+            "job_id": job.id,
+        }
 
     @staticmethod
     async def unsave_job(db: AsyncSession, user: User, job_id: UUID) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         bookmark = (
             await db.execute(
@@ -76,11 +93,12 @@ class EngagementService:
             )
         ).scalar_one_or_none()
         if not bookmark:
-            raise ResourceNotFoundError("Saved job not found.")
+            raise ResourceNotFoundError("That job isn't in your saved bookmarks.")
 
         await db.delete(bookmark)
         await db.commit()
-        return {"message": "Job removed from saved bookmarks.", "job_id": job_id}
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
+        return {"message": "Removed from your saved jobs.", "job_id": job_id}
 
     @staticmethod
     async def list_saved_jobs_enriched(
@@ -88,7 +106,7 @@ class EngagementService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         saved_items, applied_ids, total = await EngagementRepository.list_saved_jobs(
             db, profile.id, limit=limit, offset=offset
@@ -97,18 +115,21 @@ class EngagementService:
         enriched = []
         for s in saved_items:
             job = s.job
-            card = JobService.serialize_public_job_card(job)
-            fit = score_job_for_candidate(profile, job)
+            has_applied = job.id in applied_ids
             is_open = job.status == "PUBLISHED" and (
                 job.application_deadline is None or job.application_deadline >= today
             )
+            card = JobService.serialize_public_job_card(
+                job, is_saved=True, has_applied=has_applied
+            )
+            fit = score_job_for_candidate(profile, job)
             enriched.append(
                 {
                     "saved_job_id": s.id,
                     "saved_at": s.saved_at,
                     "personal_note": s.personal_note,
                     "is_still_accepting_applications": is_open,
-                    "has_already_applied": job.id in applied_ids,
+                    "has_already_applied": has_applied,
                     "ai_match_score": fit["match_score"],
                     "job": card,
                 }
@@ -121,7 +142,7 @@ class EngagementService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Complete your Job Seeker profile before creating job alerts.")
+            raise ResourceNotFoundError("Please set up your job seeker profile before creating job alerts.")
 
         existing_count = (
             await db.execute(
@@ -132,7 +153,7 @@ class EngagementService:
         ).scalar_one()
         if existing_count >= MAX_ALERTS_PER_CANDIDATE:
             raise Works24Exception(
-                message=f"You can maintain up to {MAX_ALERTS_PER_CANDIDATE} custom job alerts. Edit or delete an existing alert.",
+                message=f"You can keep up to {MAX_ALERTS_PER_CANDIDATE} job alerts active at once. Edit or remove one to add another.",
                 status_code=400,
                 code="MAX_JOB_ALERTS_REACHED",
             )
@@ -154,6 +175,7 @@ class EngagementService:
         db.add(alert)
         await db.commit()
         await db.refresh(alert)
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
         matching_jobs = await EngagementRepository.match_jobs_for_alert(db, alert, limit=25)
         return EngagementService._serialize_alert(alert, len(matching_jobs))
 
@@ -168,8 +190,12 @@ class EngagementService:
             "work_modes": alert.work_modes or [],
             "employment_types": alert.employment_types or [],
             "min_ctc_lpa": float(alert.min_ctc_lpa) if alert.min_ctc_lpa is not None else None,
-            "min_experience_years": float(alert.min_experience_years) if alert.min_experience_years is not None else None,
-            "max_experience_years": float(alert.max_experience_years) if alert.max_experience_years is not None else None,
+            "min_experience_years": (
+                float(alert.min_experience_years) if alert.min_experience_years is not None else None
+            ),
+            "max_experience_years": (
+                float(alert.max_experience_years) if alert.max_experience_years is not None else None
+            ),
             "frequency": alert.frequency,
             "is_active": alert.is_active,
             "current_matching_jobs_count": current_matches_count,
@@ -181,7 +207,7 @@ class EngagementService:
     async def list_my_alerts(db: AsyncSession, user: User) -> list[dict]:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         alerts = list(
             (
@@ -204,7 +230,7 @@ class EngagementService:
     async def preview_alert_jobs(db: AsyncSession, user: User, alert_id: UUID) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         alert = (
             await db.execute(
@@ -215,12 +241,18 @@ class EngagementService:
             )
         ).scalar_one_or_none()
         if not alert:
-            raise ResourceNotFoundError("Job alert not found.")
+            raise ResourceNotFoundError("We couldn't find that job alert.")
 
         jobs = await EngagementRepository.match_jobs_for_alert(db, alert, limit=25)
+        job_ids = [j.id for j in jobs]
+        saved_ids, applied_ids = await JobRepository.get_candidate_job_flags(
+            db=db, candidate_profile_id=profile.id, job_ids=job_ids
+        )
         items = []
         for job in jobs:
-            card = JobService.serialize_public_job_card(job)
+            card = JobService.serialize_public_job_card(
+                job, is_saved=job.id in saved_ids, has_applied=job.id in applied_ids
+            )
             fit = score_job_for_candidate(profile, job)
             card["ai_match_score"] = fit["match_score"]
             items.append(card)
@@ -236,7 +268,7 @@ class EngagementService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         alert = (
             await db.execute(
@@ -247,16 +279,19 @@ class EngagementService:
             )
         ).scalar_one_or_none()
         if not alert:
-            raise ResourceNotFoundError("Job alert not found.")
+            raise ResourceNotFoundError("We couldn't find that job alert.")
 
         updates = payload.model_dump(exclude_unset=True)
         for field, val in updates.items():
             setattr(alert, field, val)
         if "frequency" in updates:
             alert.is_active = updates["frequency"] != "PAUSED"
+        elif "is_active" in updates and not updates["is_active"]:
+            alert.frequency = "PAUSED"
 
         await db.commit()
         await db.refresh(alert)
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
         matches = await EngagementRepository.match_jobs_for_alert(db, alert, limit=25)
         return EngagementService._serialize_alert(alert, len(matches))
 
@@ -264,7 +299,7 @@ class EngagementService:
     async def delete_job_alert(db: AsyncSession, user: User, alert_id: UUID) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         alert = (
             await db.execute(
@@ -275,17 +310,18 @@ class EngagementService:
             )
         ).scalar_one_or_none()
         if not alert:
-            raise ResourceNotFoundError("Job alert not found.")
+            raise ResourceNotFoundError("We couldn't find that job alert.")
 
         await db.delete(alert)
         await db.commit()
-        return {"message": "Custom job alert deleted."}
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
+        return {"message": "Your custom job alert has been removed."}
 
     @staticmethod
     async def get_visibility_settings(db: AsyncSession, user: User) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
         setting = await EngagementRepository.get_or_create_visibility_settings(db, profile.id)
         await db.commit()
         return {
@@ -302,7 +338,7 @@ class EngagementService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
         setting = await EngagementRepository.get_or_create_visibility_settings(db, profile.id)
         setting.visibility_mode = payload.visibility_mode
         setting.blocked_company_domains = payload.blocked_company_domains
@@ -310,6 +346,7 @@ class EngagementService:
         setting.application_status_emails_enabled = payload.application_status_emails_enabled
         await db.commit()
         await db.refresh(setting)
+        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
         return {
             "visibility_mode": setting.visibility_mode,
             "blocked_company_domains": setting.blocked_company_domains or [],
@@ -320,10 +357,14 @@ class EngagementService:
 
     @staticmethod
     async def get_candidate_engagement_summary(db: AsyncSession, user: User) -> dict:
-        """Naukri-style Career Home Telemetry: Recruiter Views, Saved Jobs, Alerts & Funnel Stats."""
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
+
+        cache_key = f"candidate:engagement:{profile.id}"
+        cached = await cache_get_json(cache_key)
+        if cached is not None:
+            return cached
 
         since_30d = datetime.now(timezone.utc) - timedelta(days=30)
         views_30d = (
@@ -371,7 +412,7 @@ class EngagementService:
         setting = await EngagementRepository.get_or_create_visibility_settings(db, profile.id)
         await db.commit()
 
-        return {
+        payload = {
             "profile_completeness_score": profile.completeness_score,
             "visibility_mode": setting.visibility_mode,
             "recruiter_activity": {
@@ -380,7 +421,7 @@ class EngagementService:
                     {
                         "company_name": v.viewer_company.name if v.viewer_company else "Verified Recruiter",
                         "source": v.view_source,
-                        "viewed_at": v.viewed_at,
+                        "viewed_at": v.viewed_at.isoformat() if v.viewed_at else None,
                     }
                     for v in recent_views
                 ],
@@ -402,12 +443,14 @@ class EngagementService:
                 "offers": app_counts.get("OFFERED", 0) + app_counts.get("HIRED", 0),
             },
         }
+        await cache_set_json(cache_key, payload, ttl_seconds=30)
+        return payload
 
     @staticmethod
     async def get_similar_public_jobs(db: AsyncSession, job_id: UUID, limit: int = 6) -> list[dict]:
         base_job = await JobRepository.get_public_job_by_id(db, job_id)
         if not base_job:
-            raise ResourceNotFoundError("Job posting not found.")
+            raise ResourceNotFoundError("We couldn't find that job posting.")
 
         title_words = [w for w in base_job.job_title.split() if len(w) >= 3][:3]
         clauses = [Job.job_title.ilike(f"%{w}%") for w in title_words]
@@ -422,7 +465,7 @@ class EngagementService:
                 Job.id != base_job.id,
                 or_(*clauses) if clauses else True,
             )
-            .order_by(Job.published_at.desc())
+            .order_by(Job.published_at.desc().nullslast(), Job.created_at.desc())
             .limit(limit)
         )
         similar = list((await db.execute(stmt)).scalars().all())

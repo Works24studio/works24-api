@@ -1,4 +1,3 @@
-from datetime import datetime
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -35,5 +34,7 @@ class AtsStageTransitionRequest(BaseModel):
     @model_validator(mode="after")
     def check_stage_requirements(self) -> "AtsStageTransitionRequest":
         if self.new_status == "INTERVIEW_SCHEDULED" and self.interview_details is None:
-            raise ValueError("interview_details is required when scheduling an interview.")
+            raise ValueError("Please add interview date/time, mode, and meeting link or venue when scheduling an interview.")
+        if self.new_status == "REJECTED" and not (self.rejection_reason and self.rejection_reason.strip()):
+            raise ValueError("Please add a brief rejection reason for your hiring records.")
         return self

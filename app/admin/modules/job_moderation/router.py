@@ -9,6 +9,7 @@ from app.admin.modules.job_moderation.schemas import (
     AdminJobListItem,
     AdminJobModerationDecisionRequest,
     AdminJobTelemetryResponse,
+    JobAtsPipelineSnapshot,
 )
 from app.admin.modules.job_moderation.service import AdminJobModerationService
 from app.core.database import get_db
@@ -29,11 +30,14 @@ async def get_job_moderation_telemetry(
 
 @router.get("", status_code=status.HTTP_200_OK)
 async def list_all_platform_jobs_for_admin(
-    status_filter: Literal["PENDING_REVIEW", "PUBLISHED", "DRAFT", "REJECTED", "PAUSED", "CLOSED", "SUSPENDED"] | None = Query(
+    status_filter: Literal[
+        "PENDING_REVIEW", "PUBLISHED", "DRAFT", "REJECTED", "PAUSED", "CLOSED", "SUSPENDED"
+    ] | None = Query(
         default=None, alias="status", description="Filter by job lifecycle status (e.g., PENDING_REVIEW)"
     ),
     hiring_account_type: Literal["DIRECT_EMPLOYER", "RECRUITMENT_AGENCY"] | None = Query(default=None),
     company_id: UUID | None = Query(default=None),
+    include_ats: bool = Query(default=False, description="Include per-job ATS funnel summary"),
     q: str | None = Query(default=None, description="Search by job title, location, or company name"),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -49,12 +53,35 @@ async def list_all_platform_jobs_for_admin(
         limit=limit,
         offset=offset,
     )
+    items = []
+    for j in jobs:
+        ats_snap = (
+            await AdminJobModerationRepository.get_job_ats_pipeline_snapshot(db, j.id)
+            if include_ats
+            else None
+        )
+        items.append(AdminJobModerationService.serialize_list_item(j, ats_summary=ats_snap))
+
     return {
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [AdminJobModerationService.serialize_list_item(j) for j in jobs],
+        "items": items,
     }
+
+
+@router.get("/{job_id}/ats-summary", response_model=JobAtsPipelineSnapshot, status_code=status.HTTP_200_OK)
+async def get_job_ats_summary_for_admin(
+    job_id: UUID,
+    _: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    record = await AdminJobModerationRepository.get_job_with_poster(db, job_id)
+    if not record:
+        from app.core.exceptions import ResourceNotFoundError
+
+        raise ResourceNotFoundError("We couldn't find that job posting.")
+    return await AdminJobModerationRepository.get_job_ats_pipeline_snapshot(db, job_id)
 
 
 @router.get("/{job_id}", response_model=AdminJobDetailResponse, status_code=status.HTTP_200_OK)
@@ -63,7 +90,6 @@ async def get_admin_job_detail(
     _: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Returns full unmasked job details including true confidential client company and poster email."""
     return await AdminJobModerationService.get_job_detail(db=db, job_id=job_id)
 
 
@@ -74,12 +100,6 @@ async def moderate_and_activate_job(
     admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Super Admin Review Engine:
-      - APPROVE_AND_ACTIVATE -> Sets status=PUBLISHED and makes job live in Public Discovery & AI Match Jobs.
-      - REJECT -> Sets status=REJECTED with mandatory moderation_notes for employer revision.
-      - SUSPEND -> Immediately removes a live job from public discovery.
-    """
     return await AdminJobModerationService.moderate_job(
         db=db, job_id=job_id, admin_user=admin_user, payload=payload
     )

@@ -1,9 +1,10 @@
+ython
 from uuid import UUID
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
-from app.shared.models.application import ApplicationStatusEvent, JobApplication
+from app.shared.models.application import JobApplication
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.job import Job
 from app.shared.models.user import User
@@ -74,6 +75,7 @@ class ApplicationRepository:
         sort_by: str = "ai_match_score",
         limit: int = 25,
         offset: int = 0,
+        include_full_profile: bool = False,
     ) -> tuple[list[tuple[JobApplication, CandidateProfile, User]], int]:
         filters = [JobApplication.job_id == job_id, JobApplication.company_id == company_id]
         if status:
@@ -86,15 +88,20 @@ class ApplicationRepository:
             if sort_by == "ai_match_score"
             else JobApplication.applied_at.desc()
         )
+        profile_options = [selectinload(CandidateProfile.skills)]
+        if include_full_profile:
+            profile_options.extend(
+                [
+                    selectinload(CandidateProfile.experiences),
+                    selectinload(CandidateProfile.educations),
+                ]
+            )
+
         stmt = (
             select(JobApplication, CandidateProfile, User)
             .join(CandidateProfile, CandidateProfile.id == JobApplication.candidate_profile_id)
             .join(User, User.id == CandidateProfile.user_id)
-            .options(
-                selectinload(CandidateProfile.skills),
-                selectinload(CandidateProfile.experiences),
-                selectinload(CandidateProfile.educations),
-            )
+            .options(*profile_options)
             .where(*filters)
             .order_by(order_col, JobApplication.applied_at.desc())
             .limit(limit)

@@ -27,10 +27,9 @@ async def list_job_applicants_ranked(
     principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.APPLICATION_REVIEW)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Lists incoming applicants ranked by AI Fit Score (0-100%) or application date."""
     job = await JobRepository.get_employer_job(db, job_id, principal.company_id)
     if not job:
-        raise ResourceNotFoundError("Job posting not found for your company.")
+        raise ResourceNotFoundError("We couldn't find that job posting in your company workspace.")
 
     rows, total = await ApplicationRepository.list_job_applicants_for_employer(
         db=db,
@@ -40,6 +39,7 @@ async def list_job_applicants_ranked(
         sort_by=sort_by,
         limit=limit,
         offset=offset,
+        include_full_profile=False,
     )
     return {
         "job_id": job.id,
@@ -47,7 +47,7 @@ async def list_job_applicants_ranked(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [ApplicationService.serialize_ats_applicant(app, prof, usr) for app, prof, usr in rows],
+        "items": [ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=False) for app, prof, usr in rows],
     }
 
 
@@ -57,7 +57,6 @@ async def review_applicant_detail(
     principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.APPLICATION_REVIEW)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Opens full candidate profile + signed CV link; auto-marks APPLIED -> VIEWED on first view."""
     return await ApplicationService.open_applicant_in_ats(
         db=db,
         company_id=principal.company_id,
@@ -74,10 +73,6 @@ async def update_applicant_pipeline_stage(
     principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.APPLICATION_STATUS_UPDATE)),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    Moves candidate through SHORTLISTED, INTERVIEW_SCHEDULED, OFFERED, HIRED, or REJECTED
-    and dispatches real-time Resend email notifications to the candidate.
-    """
     return await ApplicationService.transition_ats_stage(
         db=db,
         company_id=principal.company_id,

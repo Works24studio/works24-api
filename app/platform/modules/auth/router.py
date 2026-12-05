@@ -1,23 +1,22 @@
-# app/platform/modules/auth/router.py
-from fastapi import APIRouter, Depends, status, Request
-from app.core.middleware import _get_client_ip
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
+from app.core.middleware import _get_client_ip
 from app.platform.modules.auth.schemas import (
     CandidateRegisterRequest,
     EmployerRegisterRequest,
+    ForgotPasswordRequest,
+    ForgotPasswordVerifyOtpRequest,
     PlatformLoginRequest,
     PlatformLogoutRequest,
     PlatformRefreshRequest,
     PlatformTokenResponse,
     PlatformUserSummary,
-    SendOtpRequest,
-    VerifyOtpRequest,
-    ForgotPasswordRequest,
-    ForgotPasswordVerifyOtpRequest,
     ResetPasswordRequest,
     ResetPasswordVerifyResponse,
+    SendOtpRequest,
+    VerifyOtpRequest,
 )
 from app.platform.modules.auth.service import PlatformAuthService
 from app.shared.guards.platform_guard import get_current_platform_user
@@ -33,7 +32,7 @@ async def send_verification_otp(payload: SendOtpRequest):
         purpose=payload.purpose,
         recipient_name=payload.recipient_name,
     )
-    return {"message": "Verification code sent to your email."}
+    return {"message": "We've sent a 6-digit verification code to your email. It expires in 10 minutes."}
 
 
 @router.post("/otp/verify", status_code=status.HTTP_200_OK)
@@ -47,7 +46,7 @@ async def verify_email_otp(
         code=payload.code,
         purpose=payload.purpose,
     )
-    return {"verified": True, "message": "Email verified successfully."}
+    return {"verified": True, "message": "Your email address has been verified."}
 
 
 @router.post(
@@ -109,6 +108,7 @@ async def platform_logout(
         raw_refresh_token=payload.refresh_token,
     )
 
+
 @router.post("/forgot-password", status_code=status.HTTP_200_OK)
 async def platform_forgot_password(
     payload: ForgotPasswordRequest,
@@ -121,7 +121,7 @@ async def platform_forgot_password(
         client_ip=_get_client_ip(request),
     )
     return {
-        "message": "If an active account exists for that email, a 6-digit password reset code has been sent."
+        "message": "If an active account is linked to this email, we've sent a 6-digit password reset code."
     }
 
 
@@ -153,7 +153,8 @@ async def platform_reset_password(
         payload=payload,
         client_ip=_get_client_ip(request),
     )
-    return {"message": "Password reset successful. Please sign in with your new password."}
+    return {"message": "Your password has been updated. Please sign in with your new password."}
+
 
 @router.get("/me", response_model=PlatformUserSummary, status_code=status.HTTP_200_OK)
 async def platform_me(

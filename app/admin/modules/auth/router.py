@@ -1,37 +1,37 @@
-from fastapi import APIRouter, Depends, status
+from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.admin.modules.auth.schemas import (
+    AdminForgotPasswordRequest,
+    AdminForgotPasswordVerifyOtpRequest,
     AdminLoginRequest,
     AdminLogoutRequest,
     AdminProfileSummary,
     AdminRefreshRequest,
+    AdminResetPasswordRequest,
+    AdminResetPasswordVerifyResponse,
     AdminTokenResponse,
 )
 from app.admin.modules.auth.service import AdminAuthService
 from app.core.database import get_db
+from app.core.middleware import _get_client_ip
 from app.shared.guards.admin_guard import get_current_admin
 from app.shared.models.user import User
-from fastapi import Request
-from app.admin.modules.auth.schemas import (
-    AdminForgotPasswordRequest,
-    AdminForgotPasswordVerifyOtpRequest,
-    AdminResetPasswordRequest,
-    AdminResetPasswordVerifyResponse,
-)
-from app.core.middleware import _get_client_ip
+
 router = APIRouter(prefix="/auth", tags=["Admin Auth"])
 
 
 @router.post("/login", response_model=AdminTokenResponse, status_code=status.HTTP_200_OK)
 async def admin_login(
     payload: AdminLoginRequest,
+    request: Request,
     db: AsyncSession = Depends(get_db),
 ):
     return await AdminAuthService.login(
         db=db,
         email=payload.email,
         password=payload.password,
+        client_ip=_get_client_ip(request),
     )
 
 
@@ -71,7 +71,7 @@ async def admin_forgot_password(
         client_ip=_get_client_ip(request),
     )
     return {
-        "message": "If an active Super Admin account exists for that email, a reset code has been sent."
+        "message": "If an active staff account is linked to this email, we've sent a 6-digit reset code."
     }
 
 
@@ -103,7 +103,8 @@ async def admin_reset_password(
         payload=payload,
         client_ip=_get_client_ip(request),
     )
-    return {"message": "Admin password reset successful. Please sign in with your new password."}
+    return {"message": "Your staff password has been updated. Please sign in with your new password."}
+
 
 @router.get("/me", response_model=AdminProfileSummary, status_code=status.HTTP_200_OK)
 async def admin_me(

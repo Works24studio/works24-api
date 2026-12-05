@@ -1,49 +1,67 @@
 from uuid import UUID
-from sqlalchemy import func, or_, select
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.redis import cache_delete, cache_get_json, cache_set_json
 from app.shared.models.audit import AuditLog
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.cv_analysis import CandidateCvAnalysis
 from app.shared.models.user import User
 
+TELEMETRY_CACHE_KEY = "admin:cv_gov:telemetry"
+
 
 class CvIntelligenceGovernanceRepository:
     @staticmethod
+    async def invalidate_telemetry_cache() -> None:
+        await cache_delete(TELEMETRY_CACHE_KEY)
+
+    @staticmethod
     async def get_telemetry_summary(db: AsyncSession) -> dict:
-        total_analyzed = (await db.execute(select(func.count(CandidateCvAnalysis.id)))).scalar_one()
-        unreadable_count = (
-            await db.execute(
-                select(func.count(CandidateCvAnalysis.id)).where(CandidateCvAnalysis.is_readable.is_(False))
+        cached = await cache_get_json(TELEMETRY_CACHE_KEY)
+        if cached:
+            return cached
+
+        # Single-pass aggregation across CandidateCvAnalysis + CandidateProfile
+        agg_stmt = (
+            select(
+                func.count(CandidateCvAnalysis.id).label("total_analyzed"),
+                func.coalesce(
+                    func.sum(case((CandidateCvAnalysis.is_readable.is_(False), 1), else_=0)),
+                    0,
+                ).label("unreadable_count"),
+                func.avg(
+                    case(
+                        (CandidateCvAnalysis.is_readable.is_(True), CandidateCvAnalysis.quality_score),
+                        else_=None,
+                    )
+                ).label("avg_quality"),
+                func.avg(CandidateProfile.cv_match_score).label("avg_match"),
             )
-        ).scalar_one()
-        avg_quality = (
-            await db.execute(
-                select(func.avg(CandidateCvAnalysis.quality_score)).where(
-                    CandidateCvAnalysis.is_readable.is_(True)
-                )
-            )
-        ).scalar_one()
-        avg_match = (
-            await db.execute(
-                select(func.avg(CandidateProfile.cv_match_score)).where(
-                    CandidateProfile.cv_match_score.is_not(None)
-                )
-            )
-        ).scalar_one()
+            .select_from(CandidateCvAnalysis)
+            .join(CandidateProfile, CandidateProfile.id == CandidateCvAnalysis.candidate_profile_id)
+        )
+        agg_row = (await db.execute(agg_stmt)).one()
+
         sync_commits = (
             await db.execute(
                 select(func.count(AuditLog.id)).where(AuditLog.action == "CANDIDATE_CV_SYNC_APPLIED")
             )
         ).scalar_one()
 
-        return {
-            "total_analyzed_cvs": total_analyzed,
-            "unreadable_cv_count": unreadable_count,
-            "average_quality_score": round(float(avg_quality), 2) if avg_quality is not None else None,
-            "average_match_percentage": round(float(avg_match), 1) if avg_match is not None else None,
-            "total_sync_commits_logged": sync_commits,
+        avg_q = round(float(agg_row.avg_quality), 2) if agg_row.avg_quality is not None else None
+        payload = {
+            "total_analyzed_cvs": int(agg_row.total_analyzed or 0),
+            "unreadable_cv_count": int(agg_row.unreadable_count or 0),
+            "average_quality_score": avg_q,
+            "average_pulse_score_100": int(round(avg_q * 10)) if avg_q is not None else None,
+            "average_match_percentage": (
+                round(float(agg_row.avg_match), 1) if agg_row.avg_match is not None else None
+            ),
+            "total_sync_commits_logged": int(sync_commits or 0),
         }
+        await cache_set_json(TELEMETRY_CACHE_KEY, payload, ttl_seconds=60)
+        return payload
 
     @staticmethod
     async def list_analyses(

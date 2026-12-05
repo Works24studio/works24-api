@@ -19,12 +19,15 @@ async def _purge_tokens_coro(db: AsyncSession) -> dict:
         stmt = delete(RefreshToken).where(
             or_(
                 RefreshToken.expires_at < cutoff,
-                RefreshToken.revoked_at < cutoff,
+                or_(
+                    RefreshToken.revoked_at.is_not(None),
+                    RefreshToken.revoked_at < cutoff,
+                ),
             )
         )
         res = await db.execute(stmt)
         await db.commit()
-        deleted = res.rowcount or 0
+        deleted = int(res.rowcount or 0)
         logger.info("Purged %s expired/revoked refresh tokens older than 30 days.", deleted)
         return {"status": "ok", "deleted_tokens": deleted}
 

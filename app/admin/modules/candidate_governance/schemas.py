@@ -4,6 +4,30 @@ from uuid import UUID
 from pydantic import BaseModel, Field, model_validator
 
 
+class AdminCandidateActionLogItem(BaseModel):
+    id: UUID
+    actor_user_id: UUID | None
+    action: str
+    resource_type: str
+    resource_id: UUID | None
+    ip_address: str | None = None
+    created_at: datetime
+
+
+class AdminCandidateCvSnapshot(BaseModel):
+    has_cv: bool
+    cv_filename: str | None = None
+    cv_uploaded_at: datetime | None = None
+    cv_signed_view_url: str | None = None
+    file_ext: str | None = None
+    cv_sha256: str | None = None
+    is_readable: bool | None = None
+    cv_quality_score: float | None = None
+    cv_match_score: int | None = None
+    sync_badge: str | None = None
+    analyzed_at: datetime | None = None
+
+
 class AdminCandidateListItem(BaseModel):
     profile_id: UUID
     user_id: UUID
@@ -41,8 +65,10 @@ class AdminCandidateDetailResponse(BaseModel):
     current_city: str | None
     headline: str | None
     about_me: str | None
-    date_of_birth: date | None  # Visible to Super Admin for age/compliance audit
+    date_of_birth: date | None
 
+    latest_job_title: str | None = None
+    latest_employer: str | None = None
     total_experience_months: int
     total_experience_label: str
     completeness_score: int
@@ -53,6 +79,7 @@ class AdminCandidateDetailResponse(BaseModel):
     cv_filename: str | None
     cv_uploaded_at: datetime | None
     cv_signed_view_url: str | None
+    cv_analysis: AdminCandidateCvSnapshot
 
     linkedin_url: str | None
     portfolio_github_url: str | None
@@ -74,6 +101,8 @@ class AdminCandidateDetailResponse(BaseModel):
     skills: list[dict]
     certifications: list[dict]
 
+    recent_admin_actions: list[AdminCandidateActionLogItem] = []
+
     terms_accepted_at: datetime | None
     profile_updated_at: datetime
     created_at: datetime
@@ -86,5 +115,7 @@ class CandidateProfileModerationRequest(BaseModel):
     @model_validator(mode="after")
     def require_reason_when_unpublishing(self) -> "CandidateProfileModerationRequest":
         if self.profile_status == "DRAFT" and not (self.reason and self.reason.strip()):
-            raise ValueError("A reason is required when reverting a candidate profile to DRAFT.")
+            raise ValueError(
+                "Please provide a clear reason when moving a candidate profile back to Draft."
+            )
         return self

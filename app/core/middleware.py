@@ -5,7 +5,7 @@ from fastapi import Request, Response
 from fastapi.responses import JSONResponse
 from starlette.middleware.base import BaseHTTPMiddleware
 
-from app.core.redis import get_redis
+from app.core.redis import atomic_rate_limit
 
 logger = logging.getLogger(__name__)
 
@@ -21,10 +21,10 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
     def __init__(
         self,
         app,
-        global_rpm: int = 120,
-        auth_rpm: int = 20,
-        heavy_rpm: int = 15,
-        search_rpm: int = 60,
+        global_rpm: int = 180,
+        auth_rpm: int = 30,
+        heavy_rpm: int = 20,
+        search_rpm: int = 90,
         max_json_body_bytes: int = 1_048_576,  # 1 MB
     ):
         super().__init__(app)
@@ -48,15 +48,15 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
         return "global", self.global_rpm
 
     async def dispatch(self, request: Request, call_next) -> Response:
-        # Always let CORS preflight OPTIONS pass straight through without rate-limiting
         if request.method == "OPTIONS":
             return await call_next(request)
 
+        start_perf = time.perf_counter()
         request_id = request.headers.get("X-Request-ID") or str(uuid.uuid4())
         client_ip = _get_client_ip(request)
         path = request.url.path
 
-        # 1. Enforce max body size on non-multipart (JSON) requests
+        # 1. Enforce max body size on non-multipart requests
         content_type = request.headers.get("content-type", "")
         content_length = request.headers.get("content-length")
         if content_length and "multipart/form-data" not in content_type:
@@ -65,39 +65,37 @@ class SecurityHardeningMiddleware(BaseHTTPMiddleware):
                     return JSONResponse(
                         status_code=413,
                         content={
-                            "detail": "Request payload too large.",
+                            "detail": "The data you submitted is too large. Please reduce the size and try again.",
                             "code": "PAYLOAD_TOO_LARGE",
                         },
                     )
             except ValueError:
                 pass
 
-        # 2. Redis IP-based sliding window rate limiting (fail-open if Redis is unavailable)
+        # 2. Single-roundtrip atomic Lua rate limiting (fail-open if Redis unavailable)
         bucket, limit = self._classify_route(path, request.method)
         window = int(time.time() // 60)
         redis_key = f"rl:ip:{bucket}:{client_ip}:{window}"
 
         try:
-            r = get_redis()
-            current_count = await r.incr(redis_key)
-            if current_count == 1:
-                await r.expire(redis_key, 65)
-
-            if current_count > limit:
+            allowed = await atomic_rate_limit(key=redis_key, limit=limit, window_seconds=65)
+            if not allowed:
                 return JSONResponse(
                     status_code=429,
                     headers={"Retry-After": "60", "X-Request-ID": request_id},
                     content={
-                        "detail": "Too many requests from this IP. Please slow down.",
+                        "detail": "You're moving a bit fast! Please wait a moment and try again.",
                         "code": "IP_RATE_LIMITED",
                     },
                 )
         except Exception as exc:
             logger.warning("Rate-limiter Redis unavailable (fail-open): %s", exc)
 
-        # 3. Process request & attach OWASP security headers
+        # 3. Process request & attach OWASP security + timing headers
         response = await call_next(request)
+        elapsed_ms = round((time.perf_counter() - start_perf) * 1000, 1)
         response.headers["X-Request-ID"] = request_id
+        response.headers["X-Response-Time"] = f"{elapsed_ms}ms"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"

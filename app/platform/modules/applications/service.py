@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete_pattern
 from app.core.storage import generate_signed_cv_url
 from app.platform.modules.applications.notifications import (
     build_candidate_applied_email,
@@ -24,8 +25,26 @@ from app.platform.modules.jobs.service import JobService
 from app.shared.models.application import ApplicationStatusEvent, JobApplication
 from app.shared.models.user import User
 
+ALLOWED_ATS_TRANSITIONS: dict[str, set[str]] = {
+    "APPLIED": {"VIEWED", "SHORTLISTED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED", "REJECTED"},
+    "VIEWED": {"SHORTLISTED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED", "REJECTED"},
+    "SHORTLISTED": {"VIEWED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED", "REJECTED"},
+    "INTERVIEW_SCHEDULED": {"SHORTLISTED", "OFFERED", "HIRED", "REJECTED"},
+    "OFFERED": {"HIRED", "REJECTED"},
+    "HIRED": set(),
+    "REJECTED": set(),
+    "WITHDRAWN": set(),
+}
+
 
 class ApplicationService:
+    @staticmethod
+    async def _invalidate_pipeline_caches(company_id: UUID, candidate_profile_id: UUID) -> None:
+        await cache_delete_pattern("admin:app_gov:*")
+        await cache_delete_pattern(f"employer:jobs:{company_id}:*")
+        await cache_delete_pattern(f"candidate:engagement:{candidate_profile_id}*")
+        await cache_delete_pattern(f"candidate:home:{candidate_profile_id}*")
+
     @staticmethod
     def serialize_candidate_application(app: JobApplication) -> dict:
         job_card = JobService.serialize_public_job_card(app.job)
@@ -69,12 +88,18 @@ class ApplicationService:
         candidate_user: User,
         include_full_profile: bool = False,
     ) -> dict:
+        file_ext = (app.cv_filename_snapshot or "").rsplit(".", 1)[-1].lower() if app.cv_filename_snapshot else None
         signed_cv_url = (
-            generate_signed_cv_url(app.cv_public_id_snapshot, expires_in_seconds=900)
+            generate_signed_cv_url(app.cv_public_id_snapshot, expires_in_seconds=900, file_ext=file_ext)
             if app.cv_public_id_snapshot
             else None
         )
-        latest_exp = profile.experiences[0] if profile.experiences else None
+        sorted_exps = sorted(
+            profile.experiences or [],
+            key=lambda e: (1 if e.is_current else 0, e.start_year or 0, e.start_month or 0),
+            reverse=True,
+        )
+        latest_exp = sorted_exps[0] if sorted_exps else None
 
         data = {
             "application_id": app.id,
@@ -102,13 +127,13 @@ class ApplicationService:
                     app.notice_period_days if app.notice_period_days is not None else profile.notice_period_days
                 ),
                 "expected_ctc_lpa": float(app.expected_ctc_lpa) if app.expected_ctc_lpa is not None else None,
-                "skills": [s.canonical_name for s in profile.skills],
+                "skills": [s.canonical_name for s in (profile.skills or [])],
                 "cv_filename": app.cv_filename_snapshot,
                 "cv_signed_download_url": signed_cv_url,
                 "linkedin_url": getattr(profile, "linkedin_url", None),
                 "portfolio_url": (
-                    getattr(profile, "portfolio_url", None)
-                    or getattr(profile, "portfolio_or_github_url", None)
+                    getattr(profile, "portfolio_github_url", None)
+                    or getattr(profile, "portfolio_url", None)
                     or getattr(profile, "github_url", None)
                 ),
                 "email": candidate_user.email,
@@ -129,7 +154,7 @@ class ApplicationService:
                     "is_current": e.is_current,
                     "description": e.description,
                 }
-                for e in profile.experiences
+                for e in sorted_exps
             ]
             data["candidate"]["educations"] = [
                 {
@@ -138,7 +163,7 @@ class ApplicationService:
                     "field_of_study": ed.field_of_study,
                     "graduation_year": ed.graduation_year,
                 }
-                for ed in profile.educations
+                for ed in (profile.educations or [])
             ]
             data["timeline"] = [
                 {
@@ -161,22 +186,22 @@ class ApplicationService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Complete your Job Seeker profile before applying to jobs.")
+            raise ResourceNotFoundError("Please set up your job seeker profile before applying to roles.")
 
         if profile.completeness_score < 40 and not profile.cv_public_id:
             raise Works24Exception(
-                message="Please complete your basic profile details or upload a CV before applying.",
+                message="Please add a bit more detail to your profile or upload your CV before applying.",
                 status_code=400,
                 code="PROFILE_INCOMPLETE_FOR_APPLY",
             )
 
         job = await JobRepository.get_public_job_by_id(db, job_id)
         if not job:
-            raise ResourceNotFoundError("Job posting not found or no longer active.")
+            raise ResourceNotFoundError("This job isn't active right now or may have closed.")
 
         if job.application_deadline and job.application_deadline < date.today():
             raise Works24Exception(
-                message="The application deadline for this role has passed.",
+                message="Applications for this role closed on the deadline date.",
                 status_code=400,
                 code="JOB_APPLICATION_DEADLINE_PASSED",
             )
@@ -184,15 +209,17 @@ class ApplicationService:
         existing = await ApplicationRepository.get_existing_application(db, job.id, profile.id)
         if existing:
             raise Works24Exception(
-                message="You have already applied to this job. Track progress in My Applications.",
+                message="You've already applied to this role. Check My Applications for live updates.",
                 status_code=409,
                 code="ALREADY_APPLIED",
             )
 
         fit = score_job_for_candidate(profile, job)
         expected_lpa = payload.expected_ctc_lpa
-        if expected_lpa is None and profile.expected_annual_ctc_min:
-            expected_lpa = round(profile.expected_annual_ctc_min / 100000, 2)
+        if expected_lpa is None:
+            ctc_ref = profile.expected_annual_ctc_min or profile.expected_annual_ctc_max
+            if ctc_ref is not None:
+                expected_lpa = round(ctc_ref / 100000, 2)
 
         notice_days = (
             payload.notice_period_days
@@ -223,7 +250,7 @@ class ApplicationService:
                 from_status=None,
                 to_status="APPLIED",
                 actor_user_id=user.id,
-                candidate_visible_note="Application submitted to hiring team.",
+                candidate_visible_note="Application submitted to the hiring team.",
                 email_dispatched=True,
             )
         )
@@ -238,7 +265,6 @@ class ApplicationService:
             resource_id=application.id,
         )
 
-        # Fetch job creator email for instant recruiter notification (suppress if self-actor)
         poster_email = None
         if job.created_by_user_id and job.created_by_user_id != user.id:
             poster_email = (
@@ -254,8 +280,8 @@ class ApplicationService:
         match_summary = fit["match_explanation"]
 
         await db.commit()
+        await ApplicationService._invalidate_pipeline_caches(job.company_id, profile.id)
 
-        # Queue real-time Resend emails in background
         cand_subj, cand_html = build_candidate_applied_email(cand_name, job_title, hiring_display)
         background_tasks.add_task(send_transactional_email_bg, cand_email, cand_subj, cand_html)
 
@@ -267,7 +293,7 @@ class ApplicationService:
 
         hydrated = await ApplicationRepository.get_candidate_application_detail(db, application.id, profile.id)
         return {
-            "message": "Application submitted successfully!",
+            "message": "Your application has been sent to the hiring team.",
             "application": ApplicationService.serialize_candidate_application(hydrated),
         }
 
@@ -277,21 +303,22 @@ class ApplicationService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile.")
 
         app = await ApplicationRepository.get_candidate_application_detail(db, application_id, profile.id)
         if not app:
-            raise ResourceNotFoundError("Application not found.")
+            raise ResourceNotFoundError("We couldn't find that application.")
 
         if app.status in ("HIRED", "REJECTED", "WITHDRAWN"):
             raise Works24Exception(
-                message=f"Cannot withdraw an application that is already {app.status}.",
+                message=f"This application is already {app.status.lower().replace('_', ' ')} and can't be withdrawn.",
                 status_code=400,
                 code="CANNOT_WITHDRAW_APPLICATION",
             )
 
         prev = app.status
         app.status = "WITHDRAWN"
+        app.updated_at = datetime.now(timezone.utc)
         db.add(
             ApplicationStatusEvent(
                 application_id=app.id,
@@ -310,6 +337,7 @@ class ApplicationService:
             resource_id=app.id,
         )
         await db.commit()
+        await ApplicationService._invalidate_pipeline_caches(app.company_id, profile.id)
         hydrated = await ApplicationRepository.get_candidate_application_detail(db, app.id, profile.id)
         return ApplicationService.serialize_candidate_application(hydrated)
 
@@ -320,10 +348,9 @@ class ApplicationService:
         application_id: UUID,
         actor_user: User,
     ) -> dict:
-        """Opens full candidate ATS card; logs recruiter profile view and transitions APPLIED -> VIEWED."""
         record = await ApplicationRepository.get_employer_application_detail(db, application_id, company_id)
         if not record:
-            raise ResourceNotFoundError("Application not found in your company ATS.")
+            raise ResourceNotFoundError("We couldn't find that application in your company pipeline.")
         app, profile, cand_user = record
 
         await EngagementRepository.record_profile_view_dedup(
@@ -338,20 +365,24 @@ class ApplicationService:
             now = datetime.now(timezone.utc)
             app.status = "VIEWED"
             app.viewed_at = now
+            app.updated_at = now
             db.add(
                 ApplicationStatusEvent(
                     application_id=app.id,
                     from_status="APPLIED",
                     to_status="VIEWED",
                     actor_user_id=actor_user.id,
-                    candidate_visible_note="Application viewed by hiring team.",
+                    candidate_visible_note="Application opened by hiring team.",
                     email_dispatched=False,
                 )
             )
+            await db.commit()
+            await ApplicationService._invalidate_pipeline_caches(company_id, profile.id)
+            record = await ApplicationRepository.get_employer_application_detail(db, application_id, company_id)
+            app, profile, cand_user = record
+        else:
+            await db.commit()
 
-        await db.commit()
-        record = await ApplicationRepository.get_employer_application_detail(db, application_id, company_id)
-        app, profile, cand_user = record
         return ApplicationService.serialize_ats_applicant(app, profile, cand_user, include_full_profile=True)
 
     @staticmethod
@@ -365,19 +396,21 @@ class ApplicationService:
     ) -> dict:
         record = await ApplicationRepository.get_employer_application_detail(db, application_id, company_id)
         if not record:
-            raise ResourceNotFoundError("Application not found in your company ATS.")
+            raise ResourceNotFoundError("We couldn't find that application in your company pipeline.")
         app, profile, cand_user = record
 
-        if app.status == "WITHDRAWN":
+        allowed_next = ALLOWED_ATS_TRANSITIONS.get(app.status, set())
+        if payload.new_status not in allowed_next:
             raise Works24Exception(
-                message="Candidate has already withdrawn this application.",
+                message=f"Can't move an application from {app.status.replace('_', ' ').lower()} to {payload.new_status.replace('_', ' ').lower()}.",
                 status_code=400,
-                code="APPLICATION_WITHDRAWN",
+                code="INVALID_ATS_STAGE_TRANSITION",
             )
 
         now = datetime.now(timezone.utc)
         prev_status = app.status
         app.status = payload.new_status
+        app.updated_at = now
 
         if not app.viewed_at:
             app.viewed_at = now
@@ -423,6 +456,7 @@ class ApplicationService:
         )
         cand_email = cand_user.email
         await db.commit()
+        await ApplicationService._invalidate_pipeline_caches(company_id, profile.id)
 
         if email_pkg:
             subj, html = email_pkg

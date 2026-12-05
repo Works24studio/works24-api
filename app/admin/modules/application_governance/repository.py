@@ -3,16 +3,23 @@ from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.core.redis import cache_get_json, cache_set_json
 from app.shared.models.application import JobApplication
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.company import Company
 from app.shared.models.job import Job
 from app.shared.models.user import User
 
+TELEMETRY_CACHE_KEY = "admin:app_gov:telemetry"
+
 
 class AdminApplicationGovernanceRepository:
     @staticmethod
     async def get_telemetry(db: AsyncSession) -> dict:
+        cached = await cache_get_json(TELEMETRY_CACHE_KEY)
+        if cached is not None:
+            return cached
+
         rows = (
             await db.execute(
                 select(JobApplication.status, func.count(JobApplication.id)).group_by(JobApplication.status)
@@ -21,11 +28,9 @@ class AdminApplicationGovernanceRepository:
         counts = {st: cnt for st, cnt in rows}
         total = sum(counts.values())
 
-        avg_match = (
-            await db.execute(select(func.avg(JobApplication.ai_match_score)))
-        ).scalar_one()
+        avg_match = (await db.execute(select(func.avg(JobApplication.ai_match_score)))).scalar_one()
 
-        return {
+        payload = {
             "total_applications": total,
             "applied_count": counts.get("APPLIED", 0),
             "viewed_count": counts.get("VIEWED", 0),
@@ -37,6 +42,8 @@ class AdminApplicationGovernanceRepository:
             "withdrawn_count": counts.get("WITHDRAWN", 0),
             "average_ai_match_score": round(float(avg_match), 1) if avg_match is not None else None,
         }
+        await cache_set_json(TELEMETRY_CACHE_KEY, payload, ttl_seconds=60)
+        return payload
 
     @staticmethod
     async def list_applications(

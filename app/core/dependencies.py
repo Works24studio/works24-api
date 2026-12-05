@@ -12,6 +12,7 @@ from app.core.exceptions import (
     InvalidCredentialsError,
     PermissionDeniedError,
 )
+from app.core.redis import cache_get_json, cache_set_json
 from app.core.security import decode_access_token
 
 bearer_scheme = HTTPBearer(auto_error=False)
@@ -24,19 +25,19 @@ async def get_current_user(
     from app.shared.models.user import User
 
     if not credentials or not credentials.credentials:
-        raise InvalidCredentialsError("Missing authentication token.")
+        raise InvalidCredentialsError("Please sign in to continue.")
 
     try:
         payload = decode_access_token(credentials.credentials)
         user_id = UUID(payload["sub"])
     except (ValueError, TypeError) as exc:
-        raise InvalidCredentialsError("Invalid or expired authentication token.") from exc
+        raise InvalidCredentialsError("Your session has expired. Please sign in again.") from exc
 
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
 
     if not user:
-        raise InvalidCredentialsError("User account not found.")
+        raise InvalidCredentialsError("We couldn't find your account. Please sign in again.")
 
     if user.account_status != "ACTIVE":
         raise AccountSuspendedError()
@@ -48,19 +49,29 @@ def require_permission(
     permission_code: str,
     company_scoped: bool = False,
 ) -> Callable:
-    """
-    Validates that the authenticated user holds `permission_code` via
-    USER_ROLE_ASSIGNMENTS -> ROLES -> ROLE_PERMISSIONS -> PERMISSIONS.
-    If company_scoped=True, requires `X-Company-ID` header matching USER_ROLE_ASSIGNMENTS.company_id
-    (or a global SUPER_ADMIN role where company_id IS NULL).
-    """
-
     async def _permission_dependency(
         current_user=Depends(get_current_user),
         x_company_id: str | None = Header(default=None, alias="X-Company-ID"),
         db: AsyncSession = Depends(get_db),
     ):
         from app.shared.models.rbac import Permission, Role, RolePermission, UserRoleAssignment
+
+        scope_key = "global"
+        company_uuid: UUID | None = None
+
+        if company_scoped:
+            if not x_company_id:
+                raise PermissionDeniedError("Please select an active company workspace to continue.")
+            try:
+                company_uuid = UUID(x_company_id)
+                scope_key = str(company_uuid)
+            except ValueError as exc:
+                raise PermissionDeniedError("Invalid company workspace identifier.") from exc
+
+        cache_key = f"auth:perm:{current_user.id}:{scope_key}:{permission_code}"
+        cached = await cache_get_json(cache_key)
+        if cached is True:
+            return current_user
 
         query = (
             select(Permission.code)
@@ -73,14 +84,7 @@ def require_permission(
             )
         )
 
-        if company_scoped:
-            if not x_company_id:
-                raise PermissionDeniedError("X-Company-ID header is required for this operation.")
-            try:
-                company_uuid = UUID(x_company_id)
-            except ValueError as exc:
-                raise PermissionDeniedError("Invalid X-Company-ID format.") from exc
-
+        if company_scoped and company_uuid is not None:
             query = query.where(
                 (UserRoleAssignment.company_id == company_uuid)
                 | (UserRoleAssignment.company_id.is_(None))
@@ -88,8 +92,9 @@ def require_permission(
 
         result = await db.execute(query.limit(1))
         if not result.scalar_one_or_none():
-            raise PermissionDeniedError(f"Missing required permission: {permission_code}")
+            raise PermissionDeniedError("You don't have permission to access this feature.")
 
+        await cache_set_json(cache_key, True, ttl_seconds=60)
         return current_user
 
     return _permission_dependency

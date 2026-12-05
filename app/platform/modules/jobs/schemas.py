@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date
 from decimal import Decimal
 from typing import Literal
 from uuid import UUID
@@ -24,7 +24,6 @@ class ClientCompanyCreateRequest(BaseModel):
 
 
 class JobDraftRequest(BaseModel):
-    """Save as Draft: works even if required fields are incomplete."""
     client_company_id: UUID | None = None
     is_client_confidential: bool = False
 
@@ -55,7 +54,6 @@ class JobDraftRequest(BaseModel):
 
 
 class JobPublishRequest(BaseModel):
-    """Publish / Preview Job: validates all required (*) fields and salary/deadline rules."""
     client_company_id: UUID | None = None
     is_client_confidential: bool = False
 
@@ -88,78 +86,78 @@ class JobPublishRequest(BaseModel):
     @classmethod
     def check_dept(cls, v: str) -> str:
         if v not in DEPARTMENTS:
-            raise ValueError(f"department must be one of {DEPARTMENTS}")
+            raise ValueError("Please select a valid department from the dropdown.")
         return v
 
     @field_validator("workforce_track")
     @classmethod
     def check_track(cls, v: str) -> str:
         if v not in WORKFORCE_TRACKS:
-            raise ValueError(f"workforce_track must be one of {WORKFORCE_TRACKS}")
+            raise ValueError("Please select a valid workforce discipline track.")
         return v
 
     @field_validator("employment_type")
     @classmethod
     def check_emp_type(cls, v: str) -> str:
         if v not in JOB_EMPLOYMENT_TYPES:
-            raise ValueError(f"employment_type must be one of {JOB_EMPLOYMENT_TYPES}")
+            raise ValueError("Please choose Full-time, Part-time, Contract, or Internship.")
         return v
 
     @field_validator("workplace_type")
     @classmethod
     def check_workplace(cls, v: str) -> str:
         if v not in WORKPLACE_TYPES:
-            raise ValueError(f"workplace_type must be one of {WORKPLACE_TYPES}")
+            raise ValueError("Please choose Onsite, Hybrid, or Remote.")
         return v
 
     @field_validator("experience_range")
     @classmethod
     def check_exp_range(cls, v: str) -> str:
         if v not in EXPERIENCE_RANGES:
-            raise ValueError(f"experience_range must be one of {EXPERIENCE_RANGES}")
+            raise ValueError("Please select a valid experience range preset.")
         return v
 
     @field_validator("max_notice_period")
     @classmethod
     def check_notice(cls, v: str | None) -> str | None:
         if v is not None and v not in MAX_NOTICE_PERIODS:
-            raise ValueError(f"max_notice_period must be one of {MAX_NOTICE_PERIODS}")
+            raise ValueError("Please choose a valid maximum notice period.")
         return v
 
     @field_validator("working_days")
     @classmethod
     def check_days(cls, v: str | None) -> str | None:
         if v is not None and v not in WORKING_DAYS_OPTIONS:
-            raise ValueError(f"working_days must be one of {WORKING_DAYS_OPTIONS}")
+            raise ValueError("Please select a valid working days schedule.")
         return v
 
     @field_validator("work_shift")
     @classmethod
     def check_shift(cls, v: str | None) -> str | None:
         if v is not None and v not in WORK_SHIFT_OPTIONS:
-            raise ValueError(f"work_shift must be one of {WORK_SHIFT_OPTIONS}")
+            raise ValueError("Please select Day, Night, or Rotational shift.")
         return v
 
     @model_validator(mode="after")
     def check_job_rules(self) -> "JobPublishRequest":
         if self.workplace_type in ("ONSITE", "HYBRID") and not (self.job_location and self.job_location.strip()):
-            raise ValueError("Job Location is required for Onsite and Hybrid roles.")
+            raise ValueError("Please enter a job city or location for Onsite and Hybrid roles.")
 
         if (
             self.salary_min_lpa is not None
             and self.salary_max_lpa is not None
             and self.salary_min_lpa > self.salary_max_lpa
         ):
-            raise ValueError("Minimum salary (LPA) cannot exceed maximum salary (LPA).")
+            raise ValueError("Minimum annual pay (LPA) shouldn't exceed maximum annual pay (LPA).")
 
         if self.application_deadline and self.application_deadline < date.today():
-            raise ValueError("Application deadline cannot be in the past.")
+            raise ValueError("Please pick an application deadline that is today or in the future.")
 
         return self
 
 
 class JobLifecycleStatusRequest(BaseModel):
-    status: Literal["PAUSED", "CLOSED"]
+    status: Literal["PAUSED", "PUBLISHED", "CLOSED"]
 
 
 class JobAlertPreferenceRequest(BaseModel):

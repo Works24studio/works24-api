@@ -43,10 +43,9 @@ async def list_my_applications(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_JOB_APPLY)),
     db: AsyncSession = Depends(get_db),
 ):
-    """My Applications Tracker: shows Applied, Viewed, Shortlisted, Interview Scheduled & timeline."""
     profile = await CandidateRepository.get_profile_by_user_id(db, current_user.id)
     if not profile:
-        raise ResourceNotFoundError("Candidate profile not found.")
+        raise ResourceNotFoundError("Please set up your job seeker profile to view your applications.")
     apps, total = await ApplicationRepository.list_candidate_applications(
         db=db, candidate_profile_id=profile.id, status=status_filter, limit=limit, offset=offset
     )
@@ -66,10 +65,10 @@ async def get_my_application_detail(
 ):
     profile = await CandidateRepository.get_profile_by_user_id(db, current_user.id)
     if not profile:
-        raise ResourceNotFoundError("Candidate profile not found.")
+        raise ResourceNotFoundError("Please set up your job seeker profile to view application details.")
     app = await ApplicationRepository.get_candidate_application_detail(db, application_id, profile.id)
     if not app:
-        raise ResourceNotFoundError("Application not found.")
+        raise ResourceNotFoundError("We couldn't find that application.")
     return ApplicationService.serialize_candidate_application(app)
 
 

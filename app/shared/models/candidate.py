@@ -1,7 +1,7 @@
 import uuid
 from datetime import date, datetime
 from decimal import Decimal
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Index, Integer, Numeric, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -10,6 +10,10 @@ from app.core.database import Base
 
 class CandidateProfile(Base):
     __tablename__ = "candidate_profiles"
+    __table_args__ = (
+        Index("ix_cand_profiles_status_mode_comp", "profile_status", "experience_mode", "completeness_score"),
+        Index("ix_cand_profiles_status_city", "profile_status", "current_city"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(
@@ -77,32 +81,51 @@ class CandidateProfile(Base):
     experiences: Mapped[list["CandidateExperience"]] = relationship(
         back_populates="profile",
         cascade="all, delete-orphan",
-        order_by="desc(CandidateExperience.is_current), desc(CandidateExperience.start_year), desc(CandidateExperience.start_month)",
+        order_by=lambda: (
+            CandidateExperience.is_current.desc(),
+            CandidateExperience.start_year.desc(),
+            CandidateExperience.start_month.desc(),
+        ),
     )
     projects: Mapped[list["CandidateProject"]] = relationship(
         back_populates="profile",
         cascade="all, delete-orphan",
-        order_by="desc(CandidateProject.start_year), desc(CandidateProject.start_month)",
+        order_by=lambda: (
+            CandidateProject.is_ongoing.desc(),
+            CandidateProject.start_year.desc().nullslast(),
+            CandidateProject.start_month.desc().nullslast(),
+        ),
     )
     educations: Mapped[list["CandidateEducation"]] = relationship(
         back_populates="profile",
         cascade="all, delete-orphan",
-        order_by="desc(CandidateEducation.graduation_year)",
+        order_by=lambda: CandidateEducation.graduation_year.desc(),
     )
     skills: Mapped[list["CandidateSkill"]] = relationship(
         back_populates="profile",
         cascade="all, delete-orphan",
-        order_by="desc(CandidateSkill.is_pinned), CandidateSkill.canonical_name",
+        order_by=lambda: (
+            CandidateSkill.is_pinned.desc(),
+            CandidateSkill.canonical_name.asc(),
+        ),
     )
     certifications: Mapped[list["CandidateCertification"]] = relationship(
         back_populates="profile",
         cascade="all, delete-orphan",
-        order_by="desc(CandidateCertification.issue_year)",
+        order_by=lambda: CandidateCertification.issue_year.desc().nullslast(),
+    )
+    cv_analysis: Mapped["CandidateCvAnalysis | None"] = relationship(
+        back_populates="profile",
+        uselist=False,
+        cascade="all, delete-orphan",
     )
 
 
 class CandidateExperience(Base):
     __tablename__ = "candidate_experiences"
+    __table_args__ = (
+        Index("ix_cand_exp_profile_timeline", "candidate_profile_id", "is_current", "start_year"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     candidate_profile_id: Mapped[uuid.UUID] = mapped_column(

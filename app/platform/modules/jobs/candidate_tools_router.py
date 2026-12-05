@@ -1,3 +1,4 @@
+# app/platform/modules/jobs/candidate_tools_router.py
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,10 +18,6 @@ async def get_ai_matched_jobs(
     current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_READ)),
     db: AsyncSession = Depends(get_db),
 ):
-    """
-    AI Match Jobs button: returns ranked live roles with plain-English explanations
-    (e.g., 'Matches 4 of 5 required skills. Hybrid role in your preferred location.').
-    """
     return await JobService.get_ai_matched_jobs_for_candidate(db=db, user=current_user, limit=limit)
 
 

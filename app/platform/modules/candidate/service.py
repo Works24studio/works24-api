@@ -1,10 +1,17 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from fastapi import UploadFile
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
-from app.core.storage import delete_resume_from_cloudinary, generate_signed_resume_url, upload_resume_to_cloudinary
+from app.core.redis import cache_delete_pattern
+from app.core.storage import (
+    delete_resume_from_cloudinary,
+    generate_signed_resume_url,
+    upload_resume_to_cloudinary,
+)
 from app.platform.modules.candidate.completeness import calculate_profile_completeness
 from app.platform.modules.candidate.constants import (
     AVAILABILITY_TYPES,
@@ -33,6 +40,21 @@ from app.shared.models.candidate import (
 )
 from app.shared.models.user import User
 
+logger = logging.getLogger(__name__)
+
+
+def _fire_and_forget_cloudinary_delete(public_id: str | None) -> None:
+    if not public_id:
+        return
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(delete_resume_from_cloudinary, public_id)
+        except Exception as exc:
+            logger.warning("Background Cloudinary CV cleanup failed for %s: %s", public_id, exc)
+
+    asyncio.create_task(_run())
+
 
 class CandidateService:
     @staticmethod
@@ -50,7 +72,16 @@ class CandidateService:
     @staticmethod
     def _serialize_candidate_self(profile: CandidateProfile, user: User) -> dict:
         completeness = calculate_profile_completeness(profile, user_is_verified=user.is_verified)
-        latest_exp = profile.experiences[0] if profile.experiences else None
+        sorted_exps = sorted(
+            profile.experiences or [],
+            key=lambda e: (
+                1 if e.is_current else 0,
+                e.start_year or 0,
+                e.start_month or 0,
+            ),
+            reverse=True,
+        )
+        latest_exp = sorted_exps[0] if sorted_exps else None
 
         return {
             "id": profile.id,
@@ -104,11 +135,11 @@ class CandidateService:
                     "end_year": e.end_year,
                     "is_current": e.is_current,
                     "description": e.description,
-                    "salary_label": "Current Salary" if e.is_current else "Previous Salary",
+                    "salary_label": "Current Compensation" if e.is_current else "Previous Compensation",
                     "salary_amount": float(e.salary_amount) if e.salary_amount is not None else None,
                     "salary_frequency": e.salary_frequency,
                 }
-                for e in profile.experiences
+                for e in sorted_exps
             ],
             "projects": [
                 {
@@ -123,7 +154,7 @@ class CandidateService:
                     "description": p.description,
                     "project_url": p.project_url,
                 }
-                for p in profile.projects
+                for p in (profile.projects or [])
             ],
             "educations": [
                 {
@@ -133,11 +164,11 @@ class CandidateService:
                     "field_of_study": ed.field_of_study,
                     "graduation_year": ed.graduation_year,
                     "graduation_year_label": (
-                        "Expected Graduation Year" if ed.is_currently_studying else "Graduation Year"
+                        "Expected Graduation" if ed.is_currently_studying else "Graduated"
                     ),
                     "is_currently_studying": ed.is_currently_studying,
                 }
-                for ed in profile.educations
+                for ed in (profile.educations or [])
             ],
             "skills": [
                 {
@@ -146,7 +177,7 @@ class CandidateService:
                     "canonical_name": s.canonical_name,
                     "is_pinned": s.is_pinned,
                 }
-                for s in profile.skills
+                for s in (profile.skills or [])
             ],
             "certifications": [
                 {
@@ -156,7 +187,7 @@ class CandidateService:
                     "issue_year": c.issue_year,
                     "credential_url": c.credential_url,
                 }
-                for c in profile.certifications
+                for c in (profile.certifications or [])
             ],
             "profile_updated_at": profile.profile_updated_at,
         }
@@ -224,7 +255,7 @@ class CandidateService:
             seen_canonical: set[str] = set()
             for item in skills:
                 canonical = normalize_skill_name(item.name)
-                if canonical.lower() not in seen_canonical:
+                if canonical and canonical.lower() not in seen_canonical:
                     seen_canonical.add(canonical.lower())
                     profile.skills.append(
                         CandidateSkill(
@@ -257,7 +288,7 @@ class CandidateService:
     async def get_my_profile(db: AsyncSession, user: User) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
         return CandidateService._serialize_candidate_self(profile, user)
 
     @staticmethod
@@ -268,7 +299,7 @@ class CandidateService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
 
         data = payload.model_dump(exclude_unset=True)
         experiences = payload.experiences if "experiences" in data else None
@@ -305,9 +336,11 @@ class CandidateService:
             resource_id=profile.id,
         )
         await db.commit()
+        await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+
         refreshed = await CandidateRepository.get_profile_by_user_id(db, user.id)
         return {
-            "message": "Draft saved. You can finish your profile later.",
+            "message": "Your draft is saved—pick up right where you left off whenever you're ready.",
             "profile": CandidateService._serialize_candidate_self(refreshed, user),
         }
 
@@ -319,14 +352,14 @@ class CandidateService:
     ) -> dict:
         if not user.is_verified:
             raise Works24Exception(
-                message="Please verify your email or mobile number before creating your profile.",
+                message="Please verify your email address first so recruiters can connect with you.",
                 status_code=400,
                 code="CONTACT_NOT_VERIFIED",
             )
 
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
 
         profile.experience_mode = payload.experience_mode
         profile.current_employment_status = payload.current_employment_status
@@ -374,6 +407,8 @@ class CandidateService:
             resource_id=profile.id,
         )
         await db.commit()
+        await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+
         refreshed = await CandidateRepository.get_profile_by_user_id(db, user.id)
         return CandidateService._serialize_candidate_self(refreshed, user)
 
@@ -381,7 +416,7 @@ class CandidateService:
     async def upload_or_replace_cv(db: AsyncSession, user: User, file: UploadFile) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
 
         old_public_id = profile.cv_public_id
         uploaded = await upload_resume_to_cloudinary(file=file, candidate_id=str(profile.id))
@@ -389,10 +424,11 @@ class CandidateService:
         profile.cv_public_id = uploaded.public_id
         profile.cv_filename = uploaded.original_filename
         profile.cv_uploaded_at = datetime.now(timezone.utc)
+        # Reset stale scores from any previous CV until Works24 Pulse scores the new file
+        profile.cv_quality_score = None
+        profile.cv_match_score = None
 
-        if old_public_id:
-            delete_resume_from_cloudinary(old_public_id)
-
+        _fire_and_forget_cloudinary_delete(old_public_id)
         CandidateService._recalculate_metrics(profile, user)
 
         await log_audit_event(
@@ -403,20 +439,27 @@ class CandidateService:
             resource_id=profile.id,
         )
         await db.commit()
+        await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+
         return {
             "filename": profile.cv_filename,
             "uploaded_at": profile.cv_uploaded_at,
             "completeness_score": profile.completeness_score,
-            "message": "CV uploaded successfully.",
+            "message": "Your resume is uploaded. Run Works24 Pulse next to check your score and sync profile updates.",
         }
 
     @staticmethod
     async def get_cv_view_url(db: AsyncSession, user: User) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile or not profile.cv_public_id:
-            raise ResourceNotFoundError("No CV uploaded yet.")
+            raise ResourceNotFoundError("You haven't uploaded a resume yet.")
 
-        signed_url = generate_signed_resume_url(profile.cv_public_id, expires_in_seconds=900)
+        file_ext = (profile.cv_filename or "").rsplit(".", 1)[-1].lower() if profile.cv_filename else "pdf"
+        signed_url = generate_signed_resume_url(
+            profile.cv_public_id,
+            expires_in_seconds=900,
+            file_ext=file_ext,
+        )
         return {
             "filename": profile.cv_filename,
             "signed_url": signed_url,
@@ -425,19 +468,19 @@ class CandidateService:
 
     @staticmethod
     async def remove_cv(db: AsyncSession, user: User) -> dict:
-        """Rule: If the candidate removes the CV, delete from Cloudinary and clear its scores."""
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("Candidate profile not found.")
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
 
         if profile.cv_public_id:
-            delete_resume_from_cloudinary(profile.cv_public_id)
+            old_public_id = profile.cv_public_id
             profile.cv_public_id = None
             profile.cv_filename = None
             profile.cv_uploaded_at = None
             profile.cv_quality_score = None
             profile.cv_match_score = None
 
+            _fire_and_forget_cloudinary_delete(old_public_id)
             CandidateService._recalculate_metrics(profile, user)
 
             await log_audit_event(
@@ -448,11 +491,12 @@ class CandidateService:
                 resource_id=profile.id,
             )
             await db.commit()
+            await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
 
         return {
             "has_cv": False,
             "cv_quality_score": None,
             "cv_match_score": None,
             "completeness_score": profile.completeness_score,
-            "message": "CV removed and CV review scores cleared.",
+            "message": "Your resume has been removed and its CV scores have been cleared.",
         }

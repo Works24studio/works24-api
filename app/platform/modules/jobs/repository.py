@@ -1,9 +1,12 @@
 from datetime import date
 from uuid import UUID
-from sqlalchemy import func, or_, select
+from sqlalchemy import String, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.shared.models.application import JobApplication
+from app.shared.models.company import Company
+from app.shared.models.engagement import SavedJob
 from app.shared.models.job import AgencyClientCompany, Job
 
 
@@ -19,6 +22,17 @@ class JobRepository:
             .order_by(AgencyClientCompany.client_name.asc())
         )
         return list((await db.execute(stmt)).scalars().all())
+
+    @staticmethod
+    async def get_active_agency_client(
+        db: AsyncSession, client_id: UUID, agency_company_id: UUID
+    ) -> AgencyClientCompany | None:
+        stmt = select(AgencyClientCompany).where(
+            AgencyClientCompany.id == client_id,
+            AgencyClientCompany.agency_company_id == agency_company_id,
+            AgencyClientCompany.is_active.is_(True),
+        )
+        return (await db.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
     async def get_employer_job(db: AsyncSession, job_id: UUID, company_id: UUID) -> Job | None:
@@ -77,6 +91,8 @@ class JobRepository:
                     Job.job_title.ilike(term),
                     Job.job_description.ilike(term),
                     Job.department.ilike(term),
+                    cast(Job.target_skills, String).ilike(term),
+                    Company.name.ilike(term),
                 )
             )
         if location:
@@ -98,9 +114,16 @@ class JobRepository:
         if min_salary_lpa is not None:
             filters.append(Job.salary_max_lpa >= min_salary_lpa)
 
-        total = (await db.execute(select(func.count(Job.id)).where(*filters))).scalar_one()
+        count_stmt = (
+            select(func.count(Job.id))
+            .join(Company, Company.id == Job.company_id)
+            .where(*filters)
+        )
+        total = (await db.execute(count_stmt)).scalar_one()
+
         stmt = (
             select(Job)
+            .join(Company, Company.id == Job.company_id)
             .options(selectinload(Job.company), selectinload(Job.client_company))
             .where(*filters)
             .order_by(Job.published_at.desc().nullslast(), Job.created_at.desc())
@@ -111,9 +134,48 @@ class JobRepository:
 
     @staticmethod
     async def get_public_job_by_id(db: AsyncSession, job_id: UUID) -> Job | None:
+        today = date.today()
         stmt = (
             select(Job)
             .options(selectinload(Job.company), selectinload(Job.client_company))
-            .where(Job.id == job_id, Job.status == "PUBLISHED")
+            .where(
+                Job.id == job_id,
+                Job.status == "PUBLISHED",
+                or_(Job.application_deadline.is_(None), Job.application_deadline >= today),
+            )
         )
         return (await db.execute(stmt)).scalar_one_or_none()
+
+    @staticmethod
+    async def get_candidate_job_flags(
+        db: AsyncSession, candidate_profile_id: UUID, job_ids: list[UUID]
+    ) -> tuple[set[UUID], set[UUID]]:
+        """Batch-fetches saved and applied job IDs in two lightweight indexed queries."""
+        if not job_ids:
+            return set(), set()
+
+        saved_ids = set(
+            (
+                await db.execute(
+                    select(SavedJob.job_id).where(
+                        SavedJob.candidate_profile_id == candidate_profile_id,
+                        SavedJob.job_id.in_(job_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        applied_ids = set(
+            (
+                await db.execute(
+                    select(JobApplication.job_id).where(
+                        JobApplication.candidate_profile_id == candidate_profile_id,
+                        JobApplication.job_id.in_(job_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return saved_ids, applied_ids
