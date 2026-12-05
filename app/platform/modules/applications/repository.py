@@ -32,7 +32,9 @@ class ApplicationRepository:
         if status:
             filters.append(JobApplication.status == status)
 
-        total = (await db.execute(select(func.count(JobApplication.id)).where(*filters))).scalar_one()
+        total = (
+            await db.execute(select(func.count(JobApplication.id)).where(*filters))
+        ).scalar_one()
         stmt = (
             select(JobApplication)
             .options(
@@ -76,29 +78,35 @@ class ApplicationRepository:
         offset: int = 0,
         include_full_profile: bool = False,
     ) -> tuple[list[tuple[JobApplication, CandidateProfile, User]], int]:
-        filters = [JobApplication.job_id == job_id, JobApplication.company_id == company_id]
+        filters = [
+            JobApplication.job_id == job_id,
+            JobApplication.company_id == company_id,
+        ]
         if status:
             filters.append(JobApplication.status == status)
 
-        total = (await db.execute(select(func.count(JobApplication.id)).where(*filters))).scalar_one()
+        total = (
+            await db.execute(select(func.count(JobApplication.id)).where(*filters))
+        ).scalar_one()
 
         order_col = (
             JobApplication.ai_match_score.desc()
             if sort_by == "ai_match_score"
             else JobApplication.applied_at.desc()
         )
-        profile_options = [selectinload(CandidateProfile.skills)]
+        profile_options = [
+            selectinload(CandidateProfile.skills),
+            selectinload(CandidateProfile.experiences),
+        ]
         if include_full_profile:
-            profile_options.extend(
-                [
-                    selectinload(CandidateProfile.experiences),
-                    selectinload(CandidateProfile.educations),
-                ]
-            )
+            profile_options.append(selectinload(CandidateProfile.educations))
 
         stmt = (
             select(JobApplication, CandidateProfile, User)
-            .join(CandidateProfile, CandidateProfile.id == JobApplication.candidate_profile_id)
+            .join(
+                CandidateProfile,
+                CandidateProfile.id == JobApplication.candidate_profile_id,
+            )
             .join(User, User.id == CandidateProfile.user_id)
             .options(*profile_options)
             .where(*filters)
@@ -115,7 +123,10 @@ class ApplicationRepository:
     ) -> tuple[JobApplication, CandidateProfile, User] | None:
         stmt = (
             select(JobApplication, CandidateProfile, User)
-            .join(CandidateProfile, CandidateProfile.id == JobApplication.candidate_profile_id)
+            .join(
+                CandidateProfile,
+                CandidateProfile.id == JobApplication.candidate_profile_id,
+            )
             .join(User, User.id == CandidateProfile.user_id)
             .options(
                 selectinload(JobApplication.job).selectinload(Job.company),
