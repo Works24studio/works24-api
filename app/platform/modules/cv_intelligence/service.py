@@ -253,18 +253,27 @@ class CvSyncService:
         quality_res = await CvQualityService.evaluate_cv_quality(db=db, user=user, force_reparse=False)
 
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        if not profile:
+            raise ResourceNotFoundError("Candidate profile not found.")
+        
         cv_filename = profile.cv_filename
-
         stmt = select(CandidateCvAnalysis).where(CandidateCvAnalysis.candidate_profile_id == profile.id)
         analysis = (await db.execute(stmt)).scalar_one()
-
+        if not analysis or not analysis.parsed_cv_json:
+            raise Works24Exception(
+            message="Resume analysis data is not available yet. Please run Works24 Pulse first.",
+            status_code=400,
+            code="CV_ANALYSIS_MISSING",
+         )
+        parsed_cv_snapshot = analysis.parsed_cv_json
         sync_report = compute_cv_profile_sync(
             profile=profile,
             user=user,
-            parsed_cv=analysis.parsed_cv_json,
+            parsed_cv=parsed_cv_snapshot,
         )
+        match_pct = sync_report.get("match_percentage")
         analysis.sync_report_json = sync_report
-        profile.cv_match_score = sync_report.get("match_percentage")
+        profile.cv_match_score = match_pct
         await db.commit()
 
         return {
