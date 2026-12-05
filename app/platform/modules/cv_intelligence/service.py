@@ -42,13 +42,15 @@ class CvQualityService:
         tailored_title: str | None = None
 
         if job_id:
-            job = (await db.execute(select(Job).where(Job.id == job_id))).scalar_one_or_none()
+            job = (
+                await db.execute(select(Job).where(Job.id == job_id))
+            ).scalar_one_or_none()
             if job:
-                tailored_title = job.title
+                tailored_title = job.job_title
                 job_ctx = {
-                    "title": job.title,
+                    "title": job.job_title,
                     "target_skills": job.target_skills or [],
-                    "experience_band": job.experience_band,
+                    "experience_band": getattr(job, "experience_range", None),
                 }
         return profile_ctx, job_ctx, tailored_title
 
