@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import uuid4
 
 import cloudinary
+import cloudinary.exceptions
 import cloudinary.uploader
 import cloudinary.utils
 from fastapi import UploadFile
@@ -20,8 +21,8 @@ cloudinary.config(
     secure=True,
 )
 
-ALLOWED_LOGO_EXTENSIONS = {".png", ".jpg", ".jpeg"}
-ALLOWED_LOGO_MIME_TYPES = {"image/png", "image/jpeg"}
+ALLOWED_IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_IMAGE_MIME_TYPES = {"image/png", "image/jpeg", "image/webp"}
 
 ALLOWED_RESUME_EXTENSIONS = {".pdf", ".docx"}
 ALLOWED_RESUME_MIME_TYPES = {
@@ -31,10 +32,13 @@ ALLOWED_RESUME_MIME_TYPES = {
 
 
 @dataclass
-class UploadedLogoAsset:
+class UploadedImageAsset:
     public_id: str
     secure_url: str
     original_filename: str
+
+
+UploadedLogoAsset = UploadedImageAsset
 
 
 @dataclass
@@ -46,27 +50,39 @@ class UploadedResumeAsset:
     version: int | str | None
 
 
-def _validate_logo_bytes(content: bytes, filename: str, content_type: str | None) -> str:
+def _validate_image_bytes(
+    content: bytes,
+    filename: str,
+    content_type: str | None,
+    label: str = "image",
+) -> str:
     ext = Path(filename or "").suffix.lower()
-    if ext not in ALLOWED_LOGO_EXTENSIONS:
-        raise InvalidFileFormatError("Please upload your company logo as a PNG or JPG image.")
+    if ext not in ALLOWED_IMAGE_EXTENSIONS:
+        raise InvalidFileFormatError(f"Please upload your {label} as a PNG, JPG, or WEBP image.")
 
-    if content_type and content_type not in ALLOWED_LOGO_MIME_TYPES:
-        raise InvalidFileFormatError("Unsupported image type. Please choose a PNG or JPG file.")
+    if (
+        content_type
+        and content_type not in ALLOWED_IMAGE_MIME_TYPES
+        and content_type != "application/octet-stream"
+    ):
+        raise InvalidFileFormatError("Unsupported image type. Please choose a PNG, JPG, or WEBP file.")
 
     if len(content) == 0:
-        raise InvalidFileFormatError("The selected logo file appears to be empty.")
+        raise InvalidFileFormatError(f"The selected {label} file appears to be empty.")
 
-    if len(content) > settings.MAX_LOGO_FILE_SIZE_BYTES:
+    max_bytes = getattr(settings, "MAX_LOGO_FILE_SIZE_BYTES", 2 * 1024 * 1024)
+    if len(content) > max_bytes:
         raise Works24Exception(
-            message=f"Logo file is too large. Please keep it under {settings.MAX_LOGO_FILE_SIZE_BYTES // (1024 * 1024)} MB.",
+            message=f"{label.capitalize()} file is too large. Please keep it under {max_bytes // (1024 * 1024)} MB.",
+            status_code=400,
             code="FILE_TOO_LARGE",
         )
 
     is_png = content.startswith(b"\x89PNG\r\n\x1a\n")
     is_jpg = content.startswith(b"\xff\xd8\xff")
-    if not (is_png or is_jpg):
-        raise InvalidFileFormatError("We couldn't read that image. Please upload a valid PNG or JPG file.")
+    is_webp = content.startswith(b"RIFF") and content[8:12] == b"WEBP"
+    if not (is_png or is_jpg or is_webp):
+        raise InvalidFileFormatError(f"We couldn't read that {label}. Please upload a valid PNG, JPG, or WEBP file.")
 
     return ext
 
@@ -89,6 +105,7 @@ def _validate_pdf_or_docx_bytes(content: bytes, filename: str, content_type: str
     if len(content) > settings.MAX_CV_FILE_SIZE_BYTES:
         raise Works24Exception(
             message=f"Resume file exceeds the {settings.MAX_CV_FILE_SIZE_BYTES // (1024 * 1024)} MB limit.",
+            status_code=400,
             code="FILE_TOO_LARGE",
         )
 
@@ -108,20 +125,28 @@ def _validate_pdf_or_docx_bytes(content: bytes, filename: str, content_type: str
     return ext
 
 
-async def upload_company_logo(file: UploadFile, company_id: str) -> UploadedLogoAsset:
+async def upload_company_logo(file: UploadFile, company_id: str) -> UploadedImageAsset:
     content = await file.read()
-    ext = _validate_logo_bytes(content, file.filename or "logo", file.content_type)
+    ext = _validate_image_bytes(content, file.filename or "logo.png", file.content_type, label="company logo")
 
     unique_name = f"logo_{company_id}_{uuid4().hex}"
-    result = cloudinary.uploader.upload(
-        io.BytesIO(content),
-        resource_type="image",
-        folder=settings.CLOUDINARY_LOGO_FOLDER,
-        public_id=unique_name,
-        overwrite=True,
-    )
+    folder = getattr(settings, "CLOUDINARY_LOGO_FOLDER", "works24/logos")
+    try:
+        result = cloudinary.uploader.upload(
+            io.BytesIO(content),
+            resource_type="image",
+            folder=folder,
+            public_id=unique_name,
+            overwrite=True,
+        )
+    except cloudinary.exceptions.Error as exc:
+        raise Works24Exception(
+            message="Logo upload service rejected the request. Please verify image format and try again.",
+            status_code=502,
+            code="STORAGE_UPLOAD_FAILED",
+        ) from exc
 
-    return UploadedLogoAsset(
+    return UploadedImageAsset(
         public_id=result["public_id"],
         secure_url=result["secure_url"],
         original_filename=file.filename or f"{unique_name}{ext}",
@@ -129,6 +154,40 @@ async def upload_company_logo(file: UploadFile, company_id: str) -> UploadedLogo
 
 
 def delete_company_logo(public_id: str) -> bool:
+    res = cloudinary.uploader.destroy(public_id, resource_type="image", invalidate=True)
+    return res.get("result") in {"ok", "not found"}
+
+
+async def upload_candidate_photo(file: UploadFile, candidate_id: str) -> UploadedImageAsset:
+    content = await file.read()
+    ext = _validate_image_bytes(content, file.filename or "photo.png", file.content_type, label="profile photo")
+
+    unique_name = f"photo_{candidate_id}_{uuid4().hex}"
+    folder = getattr(settings, "CLOUDINARY_PHOTO_FOLDER", "works24/candidate-photos")
+    try:
+        result = cloudinary.uploader.upload(
+            io.BytesIO(content),
+            resource_type="image",
+            folder=folder,
+            public_id=unique_name,
+            overwrite=True,
+            transformation=[{"width": 512, "height": 512, "crop": "limit", "quality": "auto"}],
+        )
+    except cloudinary.exceptions.Error as exc:
+        raise Works24Exception(
+            message="Profile photo upload failed. Please try again in a moment.",
+            status_code=502,
+            code="STORAGE_UPLOAD_FAILED",
+        ) from exc
+
+    return UploadedImageAsset(
+        public_id=result["public_id"],
+        secure_url=result["secure_url"],
+        original_filename=file.filename or f"{unique_name}{ext}",
+    )
+
+
+def delete_candidate_photo(public_id: str) -> bool:
     res = cloudinary.uploader.destroy(public_id, resource_type="image", invalidate=True)
     return res.get("result") in {"ok", "not found"}
 
@@ -162,7 +221,6 @@ def generate_signed_cv_url(
     expires_in_seconds: int = 900,
     file_ext: str | None = None,
 ) -> str:
-    """Generates a time-limited signed download URL preserving the exact PDF or DOCX extension."""
     expires_at = int(time.time()) + expires_in_seconds
     ext = (file_ext or Path(public_id).suffix.lstrip(".") or "pdf").lower().lstrip(".")
     return cloudinary.utils.private_download_url(
