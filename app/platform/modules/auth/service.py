@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from datetime import datetime, timezone
+from uuid import UUID
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -14,8 +15,10 @@ from app.core.email import (
 )
 from app.core.exceptions import (
     AccountSuspendedError,
+    EmployerRegistrationRequiredError,
     InvalidCredentialsError,
     PermissionDeniedError,
+    RoleSwitchRestrictedError,
     Works24Exception,
 )
 from app.core.redis import (
@@ -40,7 +43,9 @@ from app.platform.modules.auth.repository import PlatformAuthRepository
 from app.platform.modules.auth.schemas import (
     CandidateRegisterRequest,
     EmployerRegisterRequest,
+    PERSONAL_EMAIL_DOMAINS,
     ResetPasswordRequest,
+    validate_official_work_email,
 )
 from app.shared.guards.platform_guard import PLATFORM_TOKEN_AUDIENCE
 from app.shared.models.candidate import CandidateProfile
@@ -64,21 +69,40 @@ def _fire_and_forget_email(coro) -> None:
     task.add_done_callback(_log_exc)
 
 
+def _is_official_company_email(email: str) -> bool:
+    if "@" not in email:
+        return False
+    domain = email.strip().lower().split("@", 1)[1]
+    return domain not in PERSONAL_EMAIL_DOMAINS
+
+
 class PlatformAuthService:
     @staticmethod
     async def send_otp(email: str, purpose: str = "verify_email", recipient_name: str = "there") -> None:
+        normalized_email = email.strip().lower()
+        if purpose == "employer_work_email":
+            try:
+                validate_official_work_email(normalized_email)
+            except ValueError as exc:
+                raise Works24Exception(
+                    message=str(exc),
+                    status_code=400,
+                    code="OFFICIAL_WORK_EMAIL_REQUIRED",
+                ) from exc
+
         try:
-            code = await generate_and_store_otp(email=email, purpose=purpose)
+            code = await generate_and_store_otp(email=normalized_email, purpose=purpose)
         except ValueError as exc:
             raise Works24Exception(message=str(exc), status_code=429, code="OTP_COOLDOWN") from exc
 
         _fire_and_forget_email(
-            send_verification_otp_email(to_email=email, code=code, recipient_name=recipient_name)
+            send_verification_otp_email(to_email=normalized_email, code=code, recipient_name=recipient_name)
         )
 
     @staticmethod
     async def verify_otp(db: AsyncSession, email: str, code: str, purpose: str = "verify_email") -> bool:
-        valid = await verify_stored_otp(email=email, code=code, purpose=purpose)
+        normalized_email = email.strip().lower()
+        valid = await verify_stored_otp(email=normalized_email, code=code, purpose=purpose)
         if not valid:
             raise Works24Exception(
                 message="That verification code is incorrect or has expired. Please request a new one.",
@@ -86,7 +110,7 @@ class PlatformAuthService:
                 code="INVALID_OTP",
             )
 
-        user = await PlatformAuthRepository.get_user_by_email(db, email.strip().lower())
+        user = await PlatformAuthRepository.get_user_by_email(db, normalized_email)
         if user and not user.is_verified:
             user.is_verified = True
             await db.commit()
@@ -94,24 +118,65 @@ class PlatformAuthService:
         return True
 
     @staticmethod
-    def _compute_routing_hints(auth_ctx, candidate_profile: CandidateProfile | None) -> tuple[str, str | None, str]:
-        """Determines primary_portal, active_company_id, and exact post-auth next_route."""
-        if auth_ctx.companies:
+    def _compute_role_capabilities(
+        user: User,
+        auth_ctx,
+        candidate_profile: CandidateProfile | None,
+    ) -> dict:
+        """
+        Computes portal routing + MoM Items 18, 19 & 20 eligibility flags:
+        - MoM 19: Recruiters registered via company email cannot switch to Employee mode
+          unless they explicitly hold an active CANDIDATE role/profile.
+        - MoM 20: Employees without employer registration get explicit flag so frontend
+          shows the registration prompt instead of silently redirecting.
+        """
+        has_employer_registration = len(auth_ctx.companies) > 0
+        has_candidate_role = (
+            RoleName.CANDIDATE.value in auth_ctx.global_roles or candidate_profile is not None
+        )
+
+        company_roles = {role for c in auth_ctx.companies for role in c.roles}
+        is_company_recruiter = (
+            has_employer_registration
+            and _is_official_company_email(user.email)
+            and bool(company_roles.intersection({RoleName.RECRUITER.value, RoleName.EMPLOYER_ADMIN.value}))
+        )
+
+        # Recruiter registered via company email is restricted from switching to Employee mode
+        # unless they have an explicit CANDIDATE role assignment.
+        can_switch_to_candidate = has_candidate_role and not (
+            is_company_recruiter and RoleName.CANDIDATE.value not in auth_ctx.global_roles
+        )
+        can_switch_to_employer = has_employer_registration
+
+        if has_employer_registration:
             primary_company = auth_ctx.companies[0]
             active_company_id = str(primary_company.company_id)
-            next_route = (
-                "/employer/jobs"
-                if primary_company.verification_status == "VERIFIED"
-                else "/employer/profile"
-            )
-            return "EMPLOYER", active_company_id, next_route
+            next_route = "/employer/jobs"
+            primary_portal = "EMPLOYER"
+        else:
+            active_company_id = None
+            completeness = getattr(candidate_profile, "completeness_score", 0) or 0
+            next_route = "/candidate/home" if completeness >= 60 else "/candidate/profile"
+            primary_portal = "CANDIDATE"
 
-        completeness = getattr(candidate_profile, "completeness_score", 0) or 0
-        next_route = "/candidate/home" if completeness >= 60 else "/candidate/profile"
-        return "CANDIDATE", None, next_route
+        return {
+            "primary_portal": primary_portal,
+            "active_company_id": active_company_id,
+            "next_route": next_route,
+            "can_switch_to_candidate": can_switch_to_candidate,
+            "can_switch_to_employer": can_switch_to_employer,
+            "has_employer_registration": has_employer_registration,
+            "is_company_recruiter": is_company_recruiter,
+        }
 
     @staticmethod
-    async def _build_auth_response(db: AsyncSession, user: User) -> dict:
+    async def _build_auth_response(
+        db: AsyncSession,
+        user: User,
+        preferred_portal: str | None = None,
+        preferred_company_id: UUID | None = None,
+    ) -> dict:
         auth_ctx = await PermissionService.get_user_authorization_context(db=db, user_id=user.id)
         candidate_profile = await PlatformAuthRepository.get_candidate_profile(db=db, user_id=user.id)
 
@@ -122,15 +187,32 @@ class PlatformAuthService:
         ):
             raise PermissionDeniedError("Admin team members must sign in via the Works24 Admin Console.")
 
-        primary_portal, active_company_id, next_route = PlatformAuthService._compute_routing_hints(
-            auth_ctx, candidate_profile
-        )
+        caps = PlatformAuthService._compute_role_capabilities(user, auth_ctx, candidate_profile)
+
+        if preferred_portal == "CANDIDATE":
+            if not caps["can_switch_to_candidate"]:
+                raise RoleSwitchRestrictedError()
+            caps["primary_portal"] = "CANDIDATE"
+            caps["active_company_id"] = None
+            completeness = getattr(candidate_profile, "completeness_score", 0) or 0
+            caps["next_route"] = "/candidate/home" if completeness >= 60 else "/candidate/profile"
+        elif preferred_portal == "EMPLOYER":
+            if not caps["has_employer_registration"]:
+                raise EmployerRegistrationRequiredError()
+            target_company = next(
+                (c for c in auth_ctx.companies if c.company_id == preferred_company_id),
+                auth_ctx.companies[0],
+            )
+            caps["primary_portal"] = "EMPLOYER"
+            caps["active_company_id"] = str(target_company.company_id)
+            caps["next_route"] = "/employer/jobs"
 
         access_token = create_access_token(
             subject=user.id,
             extra_claims={
                 "aud": PLATFORM_TOKEN_AUDIENCE,
                 "portal": "PLATFORM",
+                "active_portal": caps["primary_portal"],
                 "global_roles": auth_ctx.global_roles,
                 "company_ids": [str(c.company_id) for c in auth_ctx.companies],
             },
@@ -151,9 +233,9 @@ class PlatformAuthService:
             "refresh_token": raw_refresh,
             "token_type": "bearer",
             "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
-            "primary_portal": primary_portal,
-            "active_company_id": active_company_id,
-            "next_route": next_route,
+            "primary_portal": caps["primary_portal"],
+            "active_company_id": caps["active_company_id"],
+            "next_route": caps["next_route"],
             "user": {
                 "id": user.id,
                 "email": user.email,
@@ -162,9 +244,13 @@ class PlatformAuthService:
                 "is_verified": user.is_verified,
                 "candidate_profile_id": candidate_profile.id if candidate_profile else None,
                 "full_name": candidate_profile.full_name if candidate_profile else None,
-                "primary_portal": primary_portal,
-                "active_company_id": active_company_id,
-                "next_route": next_route,
+                "primary_portal": caps["primary_portal"],
+                "active_company_id": caps["active_company_id"],
+                "next_route": caps["next_route"],
+                "can_switch_to_candidate": caps["can_switch_to_candidate"],
+                "can_switch_to_employer": caps["can_switch_to_employer"],
+                "has_employer_registration": caps["has_employer_registration"],
+                "is_company_recruiter": caps["is_company_recruiter"],
                 "global_roles": auth_ctx.global_roles,
                 "global_permissions": auth_ctx.global_permissions,
                 "companies": [
@@ -181,6 +267,30 @@ class PlatformAuthService:
                 "created_at": user.created_at,
             },
         }
+
+    @staticmethod
+    async def switch_role(
+        db: AsyncSession,
+        user: User,
+        target_role: str,
+        company_id: UUID | None = None,
+    ) -> dict:
+        await cache_delete_pattern(f"auth:perm:{user.id}:*")
+        response = await PlatformAuthService._build_auth_response(
+            db=db,
+            user=user,
+            preferred_portal=target_role,
+            preferred_company_id=company_id,
+        )
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action=f"PLATFORM_ROLE_SWITCHED_{target_role}",
+            resource_type="AUTH",
+            resource_id=user.id,
+        )
+        await db.commit()
+        return response
 
     @staticmethod
     async def register_candidate(db: AsyncSession, payload: CandidateRegisterRequest) -> dict:
@@ -241,7 +351,7 @@ class PlatformAuthService:
                 code="AUTHORIZATION_REQUIRED",
             )
 
-        normalized_email = payload.work_email.strip().lower()
+        normalized_email = validate_official_work_email(payload.work_email)
         existing = await PlatformAuthRepository.get_user_by_email(db, normalized_email)
         if existing:
             raise Works24Exception(
@@ -250,9 +360,14 @@ class PlatformAuthService:
                 code="EMAIL_ALREADY_REGISTERED",
             )
 
-        if not await consume_email_otp_verified(normalized_email, purpose="verify_email"):
+        # Accept OTP verified under either employer_work_email or verify_email purpose
+        otp_verified = await consume_email_otp_verified(
+            normalized_email, purpose="employer_work_email"
+        ) or await consume_email_otp_verified(normalized_email, purpose="verify_email")
+
+        if not otp_verified:
             raise Works24Exception(
-                message="Please verify your work email with the 6-digit code before creating your hiring account.",
+                message="Please verify your official work email with the 6-digit OTP code before creating your employer account.",
                 status_code=400,
                 code="WORK_EMAIL_NOT_VERIFIED",
             )
@@ -268,10 +383,16 @@ class PlatformAuthService:
 
         db.add(UserCredential(user_id=user.id, password_hash=hash_password(payload.password)))
 
+        # Official work email is OTP-verified at signup -> mark company VERIFIED immediately
         company = Company(
             name=payload.organisation_name.strip(),
             account_type=payload.account_type,
-            verification_status="PENDING",
+            representative_name=payload.full_name.strip(),
+            work_email=normalized_email,
+            work_email_verified=True,
+            mobile_number=payload.phone.strip() if payload.phone else None,
+            is_authorized=True,
+            verification_status="VERIFIED",
         )
         db.add(company)
         await db.flush()
@@ -298,7 +419,7 @@ class PlatformAuthService:
         await log_audit_event(
             db=db,
             actor_user_id=user.id,
-            action="EMPLOYER_REGISTERED",
+            action="EMPLOYER_REGISTERED_WORK_EMAIL_VERIFIED",
             resource_type="COMPANY",
             resource_id=company.id,
         )
@@ -378,6 +499,7 @@ class PlatformAuthService:
             stored_token.revoked_at = datetime.now(timezone.utc)
 
         await cache_delete_pattern(f"auth:perm:{user.id}:*")
+        await cache_delete_pattern(f"auth:user_status:{user.id}")
         await log_audit_event(
             db=db,
             actor_user_id=user.id,
@@ -391,9 +513,7 @@ class PlatformAuthService:
     async def get_user_summary(db: AsyncSession, user: User) -> dict:
         auth_ctx = await PermissionService.get_user_authorization_context(db=db, user_id=user.id)
         candidate_profile = await PlatformAuthRepository.get_candidate_profile(db=db, user_id=user.id)
-        primary_portal, active_company_id, next_route = PlatformAuthService._compute_routing_hints(
-            auth_ctx, candidate_profile
-        )
+        caps = PlatformAuthService._compute_role_capabilities(user, auth_ctx, candidate_profile)
         return {
             "id": user.id,
             "email": user.email,
@@ -402,9 +522,13 @@ class PlatformAuthService:
             "is_verified": user.is_verified,
             "candidate_profile_id": candidate_profile.id if candidate_profile else None,
             "full_name": candidate_profile.full_name if candidate_profile else None,
-            "primary_portal": primary_portal,
-            "active_company_id": active_company_id,
-            "next_route": next_route,
+            "primary_portal": caps["primary_portal"],
+            "active_company_id": caps["active_company_id"],
+            "next_route": caps["next_route"],
+            "can_switch_to_candidate": caps["can_switch_to_candidate"],
+            "can_switch_to_employer": caps["can_switch_to_employer"],
+            "has_employer_registration": caps["has_employer_registration"],
+            "is_company_recruiter": caps["is_company_recruiter"],
             "global_roles": auth_ctx.global_roles,
             "global_permissions": auth_ctx.global_permissions,
             "companies": [

@@ -33,11 +33,18 @@ async def get_current_user(
     except (ValueError, TypeError) as exc:
         raise InvalidCredentialsError("Your session has expired. Please sign in again.") from exc
 
+    status_cache_key = f"auth:user_status:{user_id}"
+    cached_status = await cache_get_json(status_cache_key)
+    if cached_status == "SUSPENDED":
+        raise AccountSuspendedError()
+
     result = await db.execute(select(User).where(User.id == user_id))
     user = result.scalar_one_or_none()
 
     if not user:
         raise InvalidCredentialsError("We couldn't find your account. Please sign in again.")
+
+    await cache_set_json(status_cache_key, user.account_status, ttl_seconds=60)
 
     if user.account_status != "ACTIVE":
         raise AccountSuspendedError()

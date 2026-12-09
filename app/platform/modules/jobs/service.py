@@ -82,16 +82,17 @@ class JobService:
     ) -> dict:
         company = job.company
         client = job.client_company
+        org_name = (company.name.strip() if company and company.name else "") or "Verified Employer"
 
         if job.hiring_account_type == "RECRUITMENT_AGENCY":
             if job.is_client_confidential or not client:
-                hiring_display_name = f"Hiring through {company.name}"
+                hiring_display_name = f"Hiring through {org_name}"
                 client_visible = False
             else:
-                hiring_display_name = f"{client.client_name} (via {company.name})"
+                hiring_display_name = f"{client.client_name} (via {org_name})"
                 client_visible = True
         else:
-            hiring_display_name = company.name
+            hiring_display_name = org_name
             client_visible = True
 
         is_expired = bool(job.application_deadline and job.application_deadline < date.today())
@@ -104,8 +105,8 @@ class JobService:
             "hiring_account_type": job.hiring_account_type,
             "is_client_confidential": job.is_client_confidential,
             "client_name_visible": client_visible,
-            "company_logo_url": company.logo_url,
-            "company_verified": company.verification_status in ("VERIFIED", "APPROVED"),
+            "company_logo_url": company.logo_url if company else None,
+            "company_verified": bool(company and company.verification_status in ("VERIFIED", "APPROVED")),
             "department": job.department,
             "workforce_track": job.workforce_track,
             "number_of_openings": job.number_of_openings,
@@ -236,7 +237,6 @@ class JobService:
         if not job:
             raise ResourceNotFoundError("This job isn't available anymore or may have closed.")
 
-        # Non-blocking Redis view counter increment (avoids DB write locks on every GET)
         buffered_views = 0
         try:
             r = get_redis()
@@ -347,6 +347,7 @@ class JobService:
         if not company:
             raise ResourceNotFoundError("We couldn't find your company workspace.")
 
+        title_clean = (payload.job_title or "Untitled Draft Role").strip()
         if job_id:
             job = await JobRepository.get_employer_job(db, job_id, company.id)
             if not job:
@@ -356,13 +357,13 @@ class JobService:
                 company_id=company.id,
                 created_by_user_id=user.id,
                 hiring_account_type=company.account_type,
-                slug=_build_unique_slug(payload.job_title),
+                slug=_build_unique_slug(title_clean),
             )
             db.add(job)
 
         job.client_company_id = payload.client_company_id
         job.is_client_confidential = payload.is_client_confidential
-        job.job_title = payload.job_title.strip()
+        job.job_title = title_clean
         job.department = payload.department
         job.workforce_track = payload.workforce_track
         job.number_of_openings = payload.number_of_openings
@@ -571,6 +572,11 @@ class JobService:
         if not profile:
             raise ResourceNotFoundError("Please set up your job seeker profile to unlock AI-matched roles.")
 
+        cache_key = f"candidate:ai_match:{profile.id}:{limit}"
+        cached = await cache_get_json(cache_key)
+        if cached is not None:
+            return cached
+
         jobs, _ = await JobRepository.search_public_published_jobs(db=db, limit=100, offset=0)
         job_ids = [j.id for j in jobs]
         saved_ids, applied_ids = await JobRepository.get_candidate_job_flags(
@@ -589,10 +595,12 @@ class JobService:
             scored_items.append(card)
 
         scored_items.sort(key=lambda item: item["ai_match"]["match_score"], reverse=True)
-        return {
+        payload = {
             "total_matched": len(scored_items[:limit]),
             "items": scored_items[:limit],
         }
+        await cache_set_json(cache_key, payload, ttl_seconds=120)
+        return payload
 
     @staticmethod
     async def get_or_update_job_alerts(

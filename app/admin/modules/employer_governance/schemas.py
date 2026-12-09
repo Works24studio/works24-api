@@ -1,7 +1,7 @@
 from datetime import datetime
 from typing import Literal
 from uuid import UUID
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, EmailStr, Field, field_validator, model_validator
 
 
 class AdminCompanyListItem(BaseModel):
@@ -99,7 +99,44 @@ class AgencyClientVerificationRequest(BaseModel):
 
 class UserAccountStatusRequest(BaseModel):
     account_status: Literal["ACTIVE", "SUSPENDED"]
-    reason: str | None = Field(default=None, max_length=500)
+    reason: str = Field(..., min_length=5, max_length=500, description="Mandatory reason for suspending or reinstating.")
+
+    @field_validator("reason")
+    @classmethod
+    def check_non_empty_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 5:
+            raise ValueError("Please provide a clear reason (at least 5 characters).")
+        return cleaned
+
+
+class RevokeSuspensionRequest(BaseModel):
+    reason: str = Field(
+        default="Suspension revoked by administrator.",
+        min_length=5,
+        max_length=500,
+    )
+
+    @field_validator("reason")
+    @classmethod
+    def check_non_empty_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 5:
+            raise ValueError("Please provide a clear reason for revoking the suspension.")
+        return cleaned
+
+
+class PermanentUserDeleteRequest(BaseModel):
+    confirm_email: EmailStr
+    reason: str = Field(..., min_length=8, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def check_non_empty_reason(cls, v: str) -> str:
+        cleaned = v.strip()
+        if len(cleaned) < 8:
+            raise ValueError("Please provide a clear data-retention or compliance reason (at least 8 characters).")
+        return cleaned
 
 
 class AuditLogResponse(BaseModel):

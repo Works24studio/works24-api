@@ -27,7 +27,7 @@ class JobDraftRequest(BaseModel):
     client_company_id: UUID | None = None
     is_client_confidential: bool = False
 
-    job_title: str = Field(default="Untitled Draft Job", min_length=1, max_length=255)
+    job_title: str | None = Field(default=None, max_length=255)
     department: str | None = None
     workforce_track: str | None = None
     number_of_openings: int = Field(default=1, ge=1, le=5000)
@@ -51,6 +51,30 @@ class JobDraftRequest(BaseModel):
     working_days: str | None = None
     work_shift: str | None = None
     benefits_and_perks: list[str] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def reject_empty_job_draft(self) -> "JobDraftRequest":
+        has_text = any(
+            isinstance(v, str) and v.strip()
+            for v in (
+                self.job_title,
+                self.department,
+                self.workforce_track,
+                self.employment_type,
+                self.workplace_type,
+                self.job_location,
+                self.job_description,
+                self.experience_range,
+                self.educational_qualification,
+            )
+        )
+        has_lists = bool(self.target_skills or self.required_languages or self.industry_experience or self.benefits_and_perks)
+        has_numbers = self.salary_min_lpa is not None or self.salary_max_lpa is not None or self.application_deadline is not None
+        if not (has_text or has_lists or has_numbers):
+            raise ValueError("Your job draft is empty. Please enter at least a job title, role details, or description before saving.")
+        if not (self.job_title and self.job_title.strip()):
+            self.job_title = "Untitled Draft Role"
+        return self
 
 
 class JobPublishRequest(BaseModel):
@@ -93,7 +117,7 @@ class JobPublishRequest(BaseModel):
     @classmethod
     def check_track(cls, v: str) -> str:
         if v not in WORKFORCE_TRACKS:
-            raise ValueError("Please select a valid workforce discipline track.")
+            raise ValueError("Please select a valid discipline track.")
         return v
 
     @field_validator("employment_type")

@@ -163,6 +163,7 @@ class ApplicationService:
             "ai_match_score": app.ai_match_score,
             "ai_match_summary": app.ai_match_summary,
             "skill_gap": app.skill_gap_snapshot,
+            "cover_note": app.cover_note,
             "applied_at": app.applied_at,
             "viewed_at": app.viewed_at,
             "shortlisted_at": app.shortlisted_at,
@@ -172,9 +173,13 @@ class ApplicationService:
             "candidate": {
                 "profile_id": profile.id,
                 "full_name": profile.full_name,
+                "photo_url": getattr(profile, "photo_url", None),
                 "headline": profile.headline,
                 "current_city": profile.current_city,
                 "experience_mode": profile.experience_mode,
+                "current_employment_status": getattr(
+                    profile, "current_employment_status", None
+                ),
                 "total_experience_months": profile.total_experience_months,
                 "total_experience_label": format_tenure_label(
                     profile.total_experience_months
@@ -194,6 +199,15 @@ class ApplicationService:
                     if app.expected_ctc_lpa is not None
                     else None
                 ),
+                "work_mode": getattr(profile, "work_mode", None),
+                "preferred_job_roles": getattr(
+                    profile, "preferred_job_roles", None
+                )
+                or [],
+                "preferred_work_locations": getattr(
+                    profile, "preferred_work_locations", None
+                )
+                or [],
                 "skills": [s.canonical_name for s in raw_skills],
                 "cv_filename": app.cv_filename_snapshot,
                 "cv_signed_download_url": signed_cv_url,
@@ -209,7 +223,10 @@ class ApplicationService:
         }
         if include_full_profile:
             raw_edus = _safe_loaded_list(profile, "educations")
+            raw_projects = _safe_loaded_list(profile, "projects")
+            raw_certs = _safe_loaded_list(profile, "certifications")
             events = _safe_loaded_list(app, "events")
+
             data["candidate"]["about_me"] = profile.about_me
             data["candidate"]["experiences"] = [
                 {
@@ -231,8 +248,34 @@ class ApplicationService:
                     "institution": ed.institution,
                     "field_of_study": ed.field_of_study,
                     "graduation_year": ed.graduation_year,
+                    "is_currently_studying": getattr(
+                        ed, "is_currently_studying", False
+                    ),
                 }
                 for ed in raw_edus
+            ]
+            data["candidate"]["projects"] = [
+                {
+                    "project_name": p.project_name,
+                    "organisation_name": p.organisation_name,
+                    "start_month": p.start_month,
+                    "start_year": p.start_year,
+                    "end_month": p.end_month,
+                    "end_year": p.end_year,
+                    "is_ongoing": p.is_ongoing,
+                    "description": p.description,
+                    "project_url": p.project_url,
+                }
+                for p in raw_projects
+            ]
+            data["candidate"]["certifications"] = [
+                {
+                    "certification_name": c.certification_name,
+                    "issuing_organisation": c.issuing_organisation,
+                    "issue_year": c.issue_year,
+                    "credential_url": c.credential_url,
+                }
+                for c in raw_certs
             ]
             data["timeline"] = [
                 {
@@ -391,7 +434,9 @@ class ApplicationService:
             )
         )
         if not hydrated:
-            raise ResourceNotFoundError("Application created but could not be reloaded.")
+            raise ResourceNotFoundError(
+                "Application created but could not be reloaded."
+            )
         return {
             "message": "Your application has been sent to the hiring team.",
             "application": ApplicationService.serialize_candidate_application(
@@ -405,7 +450,9 @@ class ApplicationService:
     ) -> dict:
         profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
         if not profile:
-            raise ResourceNotFoundError("We couldn't find your candidate profile.")
+            raise ResourceNotFoundError(
+                "We couldn't find your candidate profile."
+            )
 
         app = await ApplicationRepository.get_candidate_application_detail(
             db, application_id, profile.id
@@ -448,7 +495,9 @@ class ApplicationService:
             db, app.id, profile.id
         )
         if not hydrated:
-            raise ResourceNotFoundError("Application updated but could not be reloaded.")
+            raise ResourceNotFoundError(
+                "Application updated but could not be reloaded."
+            )
         return ApplicationService.serialize_candidate_application(hydrated)
 
     @staticmethod

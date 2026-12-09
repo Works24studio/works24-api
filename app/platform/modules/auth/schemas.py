@@ -4,17 +4,62 @@ from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from app.core.security import validate_password_strength
 
+PERSONAL_EMAIL_DOMAINS = frozenset(
+    {
+        "gmail.com",
+        "googlemail.com",
+        "yahoo.com",
+        "yahoo.co.in",
+        "yahoo.in",
+        "outlook.com",
+        "hotmail.com",
+        "live.com",
+        "msn.com",
+        "icloud.com",
+        "me.com",
+        "mac.com",
+        "aol.com",
+        "rediffmail.com",
+        "proton.me",
+        "protonmail.com",
+        "zoho.com",
+        "yandex.com",
+        "mail.com",
+        "gmx.com",
+    }
+)
+
+
+def validate_official_work_email(email: str) -> str:
+    normalized = email.strip().lower()
+    if "@" not in normalized:
+        raise ValueError("Please enter a valid official work email address.")
+    domain = normalized.split("@", 1)[1]
+    if domain in PERSONAL_EMAIL_DOMAINS:
+        raise ValueError(
+            "Please use your official company work email address (personal domains like Gmail, Yahoo, or Outlook are not accepted for Employer registration)."
+        )
+    return normalized
+
 
 class SendOtpRequest(BaseModel):
     email: EmailStr
-    purpose: Literal["verify_email", "reset_password"] = "verify_email"
+    purpose: Literal["verify_email", "employer_work_email", "reset_password"] = "verify_email"
     recipient_name: str = Field(default="there", max_length=100)
+
+    @field_validator("email")
+    @classmethod
+    def check_work_email_if_employer(cls, v: str, info) -> str:
+        normalized = v.strip().lower()
+        if info.data.get("purpose") == "employer_work_email":
+            return validate_official_work_email(normalized)
+        return normalized
 
 
 class VerifyOtpRequest(BaseModel):
     email: EmailStr
     code: str = Field(..., min_length=6, max_length=6, pattern=r"^\d{6}$")
-    purpose: Literal["verify_email", "reset_password"] = "verify_email"
+    purpose: Literal["verify_email", "employer_work_email", "reset_password"] = "verify_email"
 
 
 class CandidateRegisterRequest(BaseModel):
@@ -38,6 +83,11 @@ class EmployerRegisterRequest(BaseModel):
     organisation_name: str = Field(..., min_length=2, max_length=255)
     is_authorized: bool = Field(..., description="Must be True to create an employer or agency account.")
 
+    @field_validator("work_email")
+    @classmethod
+    def check_official_work_email(cls, v: str) -> str:
+        return validate_official_work_email(v)
+
     @field_validator("password")
     @classmethod
     def check_password_strength(cls, v: str) -> str:
@@ -55,6 +105,11 @@ class PlatformRefreshRequest(BaseModel):
 
 class PlatformLogoutRequest(BaseModel):
     refresh_token: str = Field(..., min_length=20)
+
+
+class RoleSwitchRequest(BaseModel):
+    target_role: Literal["CANDIDATE", "EMPLOYER"]
+    company_id: UUID | None = None
 
 
 class CompanyWorkspaceItem(BaseModel):
@@ -77,6 +132,10 @@ class PlatformUserSummary(BaseModel):
     primary_portal: Literal["CANDIDATE", "EMPLOYER"] = "CANDIDATE"
     active_company_id: str | None = None
     next_route: str = "/candidate/home"
+    can_switch_to_candidate: bool = True
+    can_switch_to_employer: bool = False
+    has_employer_registration: bool = False
+    is_company_recruiter: bool = False
     global_roles: list[str]
     global_permissions: list[str]
     companies: list[CompanyWorkspaceItem]

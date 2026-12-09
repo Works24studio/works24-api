@@ -111,6 +111,23 @@ class CandidateProfileDraftRequest(BaseModel):
     linkedin_url: str | None = Field(default=None, max_length=500)
     portfolio_github_url: str | None = Field(default=None, max_length=500)
 
+    @model_validator(mode="after")
+    def reject_completely_empty_draft(self) -> "CandidateProfileDraftRequest":
+        raw = self.model_dump(exclude_unset=True)
+        has_any_value = False
+        for val in raw.values():
+            if isinstance(val, str) and val.strip():
+                has_any_value = True
+                break
+            if isinstance(val, list) and len(val) > 0:
+                has_any_value = True
+                break
+            if val is not None and not isinstance(val, (str, list)):
+                has_any_value = True
+                break
+        if not has_any_value:
+            raise ValueError("Your draft is empty. Please enter at least one detail before saving.")
+        return self
 
 class CandidateProfileSubmitRequest(BaseModel):
     experience_mode: Literal["FRESHER", "EXPERIENCED"]

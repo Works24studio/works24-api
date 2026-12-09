@@ -1,20 +1,36 @@
-from datetime import datetime, timezone
+import asyncio
+import logging
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.admin.modules.crm_governance.service import AdminCrmGovernanceService
 from app.admin.modules.employer_governance.repository import EmployerGovernanceRepository
 from app.admin.modules.employer_governance.schemas import (
     CompanyVerificationRequest,
+    PermanentUserDeleteRequest,
     UserAccountStatusRequest,
 )
 from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete_pattern
 from app.shared.models.company import AgencyClient
-from app.shared.models.user import RefreshToken, User
+from app.shared.models.user import User
+
+logger = logging.getLogger(__name__)
+
+
+def _dispatch_email_non_blocking(coro) -> None:
+    task = asyncio.create_task(coro)
+
+    def _on_done(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception():
+            logger.error("Employer governance email dispatch failed: %s", t.exception())
+
+    task.add_done_callback(_on_done)
 
 
 class EmployerGovernanceService:
@@ -89,6 +105,7 @@ class EmployerGovernanceService:
             resource_id=company.id,
         )
         await db.commit()
+        await cache_delete_pattern(f"employer:profile:{company.id}*")
 
         if company.work_email and payload.status in {"VERIFIED", "REJECTED"}:
             status_text = "Verified" if payload.status == "VERIFIED" else "Rejected"
@@ -97,15 +114,17 @@ class EmployerGovernanceService:
                 if payload.status == "VERIFIED"
                 else f"<p><strong>Reason:</strong> {company.rejection_reason}</p>"
             )
-            await send_email(
-                to_email=company.work_email,
-                subject=f"Works24 Organisation Verification: {status_text}",
-                html_body=(
-                    f"<p>Hi {company.representative_name or 'there'},</p>"
-                    f"<p>Your hiring profile for <strong>{company.name}</strong> has been marked as <strong>{status_text}</strong>.</p>"
-                    f"{extra_note}"
-                    f"<p><a href='{settings.EMPLOYER_PORTAL_URL}'>Open Employer Portal</a></p>"
-                ),
+            _dispatch_email_non_blocking(
+                send_email(
+                    to_email=company.work_email,
+                    subject=f"Works24 Organisation Verification: {status_text}",
+                    html_body=(
+                        f"<p>Hi {company.representative_name or 'there'},</p>"
+                        f"<p>Your hiring profile for <strong>{company.name}</strong> has been marked as <strong>{status_text}</strong>.</p>"
+                        f"{extra_note}"
+                        f"<p><a href='{settings.EMPLOYER_PORTAL_URL}'>Open Employer Portal</a></p>"
+                    ),
+                )
             )
 
         return await EmployerGovernanceService.get_company_detail(db, company.id)
@@ -140,38 +159,35 @@ class EmployerGovernanceService:
         admin_user: User,
         payload: UserAccountStatusRequest,
     ) -> dict:
-        if target_user_id == admin_user.id:
-            raise Works24Exception(
-                message="You cannot change your own Super Admin account status.",
-                status_code=400,
-                code="SELF_MODIFICATION_FORBIDDEN",
-            )
-
-        target_user = (await db.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
-        if not target_user:
-            raise ResourceNotFoundError("User not found.")
-
-        target_user.account_status = payload.account_status
-
-        # Immediately revoke all active refresh tokens when suspending a user
-        if payload.account_status == "SUSPENDED":
-            await db.execute(
-                update(RefreshToken)
-                .where(RefreshToken.user_id == target_user.id, RefreshToken.revoked_at.is_(None))
-                .values(revoked_at=datetime.now(timezone.utc))
-            )
-
-        await log_audit_event(
+        """
+        Unified suspension / reinstatement handler for any Candidate, Employer, or Recruiter:
+        - Requires mandatory reason
+        - Preserves all profile & company data
+        - Revokes active sessions & auth caches on suspension
+        - Dispatches Resend notification email
+        """
+        return await AdminCrmGovernanceService.update_user_account_status(
             db=db,
-            actor_user_id=admin_user.id,
-            action=f"USER_ACCOUNT_{payload.account_status}",
-            resource_type="USER",
-            resource_id=target_user.id,
+            target_user_id=target_user_id,
+            new_status=payload.account_status,
+            reason=payload.reason,
+            actor_admin=admin_user,
         )
-        await db.commit()
 
-        return {
-            "user_id": target_user.id,
-            "email": target_user.email,
-            "account_status": target_user.account_status,
-        }
+    @staticmethod
+    async def permanently_delete_user(
+        db: AsyncSession,
+        target_user_id: UUID,
+        admin_user: User,
+        payload: PermanentUserDeleteRequest,
+    ) -> dict:
+        """
+        Permanent account deletion (MoM Item 2), strictly separated from suspension.
+        """
+        return await AdminCrmGovernanceService.permanently_delete_user(
+            db=db,
+            target_user_id=target_user_id,
+            confirm_email=payload.confirm_email,
+            reason=payload.reason,
+            actor_admin=admin_user,
+        )

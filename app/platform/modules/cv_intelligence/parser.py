@@ -10,8 +10,8 @@ from app.core.config import settings
 EMAIL_REGEX = re.compile(r"[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}")
 PHONE_REGEX = re.compile(r"(?:\+?\d{1,3}[\s-]?)?(?:\(?\d{3,5}\)?[\s-]?)?\d{3,5}[\s-]?\d{4,5}")
 LINKEDIN_REGEX = re.compile(r"(?:https?://)?(?:www\.)?linkedin\.com/in/[a-zA-Z0-9_-]+", re.IGNORECASE)
-GITHUB_PORTFOLIO_REGEX = re.compile(
-    r"(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|behance\.net|dribbble\.com|medium\.com|kaggle\.com)/[a-zA-Z0-9_.-]+",
+PORTFOLIO_URL_REGEX = re.compile(
+    r"(?:https?://)?(?:www\.)?(?:github\.com|gitlab\.com|behance\.net|dribbble\.com|medium\.com|kaggle\.com|orcid\.org|ssrn\.com|linktr\.ee)/[a-zA-Z0-9_.-]+",
     re.IGNORECASE,
 )
 RAW_URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -19,38 +19,47 @@ RAW_URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 METRIC_REGEX = re.compile(
     r"(?:\b\d+(?:\.\d+)?\s*%|\b(?:₹|\$|rs\.?|inr|usd|eur|gbp)\s*\d+(?:[.,]\d+)?\s*(?:lpa|cr|k|m|b|lakh|crore)?\b|"
     r"\b\d+(?:\.\d+)?\s*(?:lpa|cr|lakh|crore)\b|\b\d+(?:\.\d+)?x\b|"
-    r"\b(?:increased|reduced|improved|grew|saved|managed|led|delivered|closed|hired|built|processed|scaled|boosted|cut|generated|achieved)\b[^.\n]{0,55}\b\d+\b)",
+    r"\b(?:increased|reduced|improved|grew|saved|managed|led|delivered|closed|hired|built|processed|scaled|boosted|cut|generated|achieved|audited|reconciled|served|trained|resolved|exceeded|retained)\b[^.\n]{0,55}\b\d+\b)",
     re.IGNORECASE,
 )
 
+# Universal action verbs across Healthcare, Finance, Sales, Operations, Legal, Education, Admin & Tech
 ACTION_VERBS = {
-    "accelerated", "achieved", "architected", "automated", "boosted", "built", "championed",
-    "closed", "collaborated", "consolidated", "coordinated", "created", "decreased", "delivered",
-    "designed", "developed", "directed", "drove", "elevated", "engineered", "established",
-    "executed", "expanded", "facilitated", "forecasted", "formulated", "founded", "generated",
-    "grew", "headed", "implemented", "improved", "increased", "initiated", "innovated",
-    "integrated", "launched", "led", "managed", "mentored", "migrated", "modernized",
-    "negotiated", "optimized", "orchestrated", "organized", "overhauled", "owned", "pioneered",
-    "planned", "produced", "reconciled", "redesigned", "reduced", "reengineered", "resolved",
-    "revamped", "scaled", "shipped", "spearheaded", "standardized", "streamlined", "structured",
-    "supervised", "trained", "transformed", "upgraded",
+    "accelerated", "accounted", "achieved", "acquired", "administered", "advised", "allocated",
+    "analyzed", "architected", "assessed", "audited", "automated", "balanced", "boosted",
+    "budgeted", "built", "championed", "closed", "coached", "collaborated", "compiled",
+    "conducted", "consolidated", "consulted", "coordinated", "counseled", "created", "cultivated",
+    "decreased", "delivered", "designed", "developed", "diagnosed", "directed", "dispatched",
+    "drafted", "drove", "educated", "elevated", "engineered", "established", "evaluated",
+    "exceeded", "executed", "expanded", "facilitated", "forecasted", "formulated", "founded",
+    "generated", "governed", "grew", "guided", "headed", "implemented", "improved",
+    "increased", "initiated", "innovated", "inspected", "instructed", "integrated", "investigated",
+    "launched", "led", "liaised", "maintained", "managed", "mentored", "migrated",
+    "mitigated", "modernized", "monitored", "negotiated", "onboarded", "operated", "optimized",
+    "orchestrated", "organized", "overhauled", "oversaw", "owned", "partnered", "pioneered",
+    "planned", "prepared", "presented", "processed", "procured", "produced", "published",
+    "reconciled", "recruited", "redesigned", "reduced", "reengineered", "regulated", "remediated",
+    "reported", "represented", "researched", "resolved", "restructured", "retained", "revamped",
+    "reviewed", "scaled", "scheduled", "secured", "served", "shipped", "sourced",
+    "spearheaded", "standardized", "streamlined", "structured", "supervised", "supported",
+    "surveyed", "trained", "transformed", "treated", "upgraded", "validated", "verified",
 }
 
 WEAK_OPENERS = (
     "responsible for", "worked on", "helped with", "assisted with", "tasked with",
-    "duties included", "involved in", "handled", "did ",
+    "duties included", "involved in", "handled", "did ", "was part of", "participated in",
 )
 
 SOFT_SKILL_SIGNALS = {
-    "stakeholder management": ("stakeholder", "cross-functional", "client-facing", "executive", "alignment"),
-    "leadership & mentoring": ("mentored", "coached", "supervised", "led a team", "team of", "hired", "onboarded"),
-    "problem solving": ("resolved", "troubleshot", "root cause", "diagnosed", "bottleneck", "mitigated"),
-    "communication": ("presented", "authored", "documented", "negotiated", "workshop", "briefed"),
-    "ownership & agility": ("end-to-end", "spearheaded", "owned", "agile", "scrum", "deadline", "prioritized"),
+    "stakeholder & client management": ("stakeholder", "client", "customer", "cross-functional", "vendor", "patient", "partner", "executive"),
+    "leadership & mentoring": ("mentored", "coached", "supervised", "led a team", "team of", "hired", "onboarded", "trained"),
+    "problem solving & compliance": ("resolved", "troubleshot", "root cause", "diagnosed", "bottleneck", "mitigated", "audit", "compliance"),
+    "communication & negotiation": ("presented", "authored", "documented", "negotiated", "workshop", "briefed", "counseled", "reported"),
+    "ownership & execution": ("end-to-end", "spearheaded", "owned", "deadline", "prioritized", "turnaround", "delivered"),
 }
 
 LEADERSHIP_SIGNALS_REGEX = re.compile(
-    r"\b(?:led\s+(?:a\s+)?team|team\s+of\s+\d+|mentored|managed\s+\d+|supervised|p&l|budget|roadmap|stakeholders|cross-functional|hired|direct\s+reports|tech\s+lead|team\s+lead|head\s+of|president|captain|coordinator)\b",
+    r"\b(?:led\s+(?:a\s+)?team|team\s+of\s+\d+|mentored|managed\s+\d+|supervised|p&l|budget|stakeholders|cross-functional|hired|direct\s+reports|team\s+lead|manager|supervisor|head\s+of|president|captain|coordinator|chairperson|committee)\b",
     re.IGNORECASE,
 )
 
@@ -89,12 +98,12 @@ MONTH_MAP: dict[str, int] = {
 }
 
 SECTION_HEADERS = {
-    "summary": ("summary", "objective", "about me", "profile", "professional summary", "career objective", "executive summary"),
-    "experience": ("experience", "work history", "employment", "work experience", "career history", "professional experience"),
-    "internships_projects": ("internship", "internships", "projects", "academic projects", "personal projects", "key projects", "coursework"),
-    "skills": ("skills", "technical skills", "core competencies", "key skills", "technologies", "tools", "areas of expertise"),
-    "education": ("education", "academic", "qualification", "qualifications", "educational background", "academic background"),
-    "certifications": ("certification", "certifications", "licenses", "awards", "achievements", "honors", "publications"),
+    "summary": ("summary", "objective", "about me", "profile", "professional summary", "career objective", "executive summary", "career summary"),
+    "experience": ("experience", "work history", "employment", "work experience", "career history", "professional experience", "clinical experience", "teaching experience"),
+    "internships_projects": ("internship", "internships", "projects", "academic projects", "personal projects", "key projects", "coursework", "research", "case studies"),
+    "skills": ("skills", "technical skills", "core competencies", "key skills", "technologies", "tools", "areas of expertise", "domain expertise", "competencies"),
+    "education": ("education", "academic", "qualification", "qualifications", "educational background", "academic background", "academics"),
+    "certifications": ("certification", "certifications", "licenses", "licensure", "awards", "achievements", "honors", "publications", "training"),
 }
 
 GENERIC_DOC_HEADERS = {"resume", "curriculum vitae", "cv", "bio data", "biodata", "profile"}
@@ -113,6 +122,9 @@ COMMON_TYPOS = {
     "implimented": "implemented",
     "communicaiton": "communication",
     "analyis": "analysis",
+    "custmer": "customer",
+    "finanical": "financial",
+    "opertions": "operations",
 }
 
 
@@ -225,24 +237,35 @@ async def _enrich_with_openai_if_available(raw_text: str, parsed: dict) -> dict:
     try:
         import httpx
 
+        weak_list = parsed.get("weak_bullets", [])[:5]
         prompt = (
-            "Extract structured resume fields from the resume text below into strict JSON with keys: "
-            "detected_name (string|null), headline (string|null), city (string|null), "
-            "experiences (list of {company_name, job_title, start_month, start_year, end_month, end_year, is_current}), "
-            "educations (list of {qualification, institution, graduation_year}), "
-            "skills (list of strings), bullet_rewrites (list of up to 3 objects {original_bullet, improved_bullet, reason} "
-            "improving weak bullets with quantified metrics).\n\nRESUME:\n" + raw_text[:6000]
+            "You are a universal career & resume specialist across ALL industries (healthcare, finance, sales, operations, "
+            "education, legal, hospitality, engineering, and fresh graduates). Extract structured resume fields into strict JSON:\n"
+            "- detected_name (string|null)\n"
+            "- headline (string|null)\n"
+            "- city (string|null)\n"
+            "- detected_industry (string, e.g., Healthcare, Finance, Sales, Operations, Education, Engineering, General)\n"
+            "- experiences (list of {company_name, job_title, start_month, start_year, end_month, end_year, is_current})\n"
+            "- educations (list of {qualification, institution, graduation_year})\n"
+            "- skills (list of strings)\n"
+            "- bullet_rewrites: For EACH bullet in WEAK_BULLETS below, return an object "
+            "{original_bullet, mistake_identified, improved_bullet, reason} where:\n"
+            "  * mistake_identified explains the SPECIFIC flaw in THAT exact line (e.g., passive phrasing, missing client/volume scale, no outcome metric, or vague scope),\n"
+            "  * improved_bullet rewrites THAT specific line using the candidate's actual domain context and realistic placeholder metrics ([X%], [N clients/cases]) without inventing false facts,\n"
+            "  * reason explains clearly how the rewrite closes the mistake.\n"
+            "Never repeat the same generic sentence across bullets.\n\n"
+            f"WEAK_BULLETS:\n{json.dumps(weak_list)}\n\nRESUME:\n{raw_text[:6000]}"
         )
-        async with httpx.AsyncClient(timeout=12.0) as client:
+        async with httpx.AsyncClient(timeout=14.0) as client:
             resp = await client.post(
                 "https://api.openai.com/v1/chat/completions",
                 headers={"Authorization": f"Bearer {settings.OPENAI_API_KEY}"},
                 json={
                     "model": "gpt-4o-mini",
                     "response_format": {"type": "json_object"},
-                    "temperature": 0.2,
+                    "temperature": 0.25,
                     "messages": [
-                        {"role": "system", "content": "You are an expert ATS & executive resume analyst."},
+                        {"role": "system", "content": "You are an expert universal career coach and resume analyst."},
                         {"role": "user", "content": prompt},
                     ],
                 },
@@ -255,6 +278,8 @@ async def _enrich_with_openai_if_available(raw_text: str, parsed: dict) -> dict:
                     parsed["detected_headline"] = data["headline"]
                 if data.get("city"):
                     parsed["detected_city"] = data["city"]
+                if data.get("detected_industry"):
+                    parsed["detected_industry"] = data["detected_industry"]
                 if data.get("experiences"):
                     parsed["experiences"] = data["experiences"][:12]
                 if data.get("educations"):
@@ -263,7 +288,7 @@ async def _enrich_with_openai_if_available(raw_text: str, parsed: dict) -> dict:
                     merged = list(dict.fromkeys([*parsed.get("extracted_skills", []), *data["skills"]]))
                     parsed["extracted_skills"] = merged[:45]
                 if data.get("bullet_rewrites"):
-                    parsed["llm_bullet_rewrites"] = data["bullet_rewrites"][:4]
+                    parsed["llm_bullet_rewrites"] = data["bullet_rewrites"][:5]
     except Exception:
         pass
     return parsed
@@ -271,7 +296,7 @@ async def _enrich_with_openai_if_available(raw_text: str, parsed: dict) -> dict:
 
 def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = None) -> dict:
     """
-    Deep Works24 Pulse Document Parser:
+    Universal Works24 Pulse Document Parser:
     Extracts text, DOCX headers/footers, section order, bullet length distribution,
     word repetition, typos, bias/PII signals, dates consistency, and leadership/soft-skill cues.
     """
@@ -324,18 +349,16 @@ def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = N
             "raw_text_preview": full_text[:500],
         }
 
-    # Contact & Link Compliance (checks body vs header/footer placement)
     emails = list(dict.fromkeys(EMAIL_REGEX.findall(full_text)))
     body_emails = EMAIL_REGEX.findall(body_text)
     phones = list(
         dict.fromkeys([p.strip() for p in PHONE_REGEX.findall(full_text) if len(re.sub(r"\D", "", p)) >= 10])
     )
     linkedin_urls = list(dict.fromkeys(LINKEDIN_REGEX.findall(full_text)))
-    portfolio_urls = list(dict.fromkeys(GITHUB_PORTFOLIO_REGEX.findall(full_text)))
+    portfolio_urls = list(dict.fromkeys(PORTFOLIO_URL_REGEX.findall(full_text)))
     all_urls = list(dict.fromkeys(RAW_URL_REGEX.findall(full_text)))
     links_trapped_in_header = bool(header_footer_lines) and not body_emails and bool(emails)
 
-    # Smart Candidate Name Heuristic (skips "RESUME", "CV", emails, numbers)
     detected_name = None
     for ln in lines[:6]:
         clean_cand = re.sub(r"[^A-Za-z\s.]", "", ln).strip()
@@ -349,7 +372,6 @@ def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = N
             detected_name = clean_cand
             break
 
-    # Section Segmentation & Order Tracking
     detected_sections: dict[str, list[str]] = {k: [] for k in SECTION_HEADERS}
     section_order: list[str] = []
     active_section: str | None = None
@@ -370,7 +392,6 @@ def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = N
         if active_section:
             detected_sections[active_section].append(line)
 
-    # Bullet Analysis (Length, Action Verbs, Weak Openers, Unquantified Candidates)
     bullet_lines: list[str] = []
     for sec in ("experience", "internships_projects", "certifications"):
         for ln in detected_sections[sec]:
@@ -384,19 +405,20 @@ def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = N
     ]
     weak_bullets = [
         b for b in bullet_lines
-        if any(b.lower().startswith(w) for w in WEAK_OPENERS) or not METRIC_REGEX.search(b)
+        if any(b.lower().startswith(w) for w in WEAK_OPENERS)
+        or not METRIC_REGEX.search(b)
+        or len(b.split()) < 7
+        or len(b.split()) > 34
     ]
     bullet_word_lengths = [len(b.split()) for b in bullet_lines]
     ideal_length_bullets = [w for w in bullet_word_lengths if 10 <= w <= 28]
 
-    # Repetition & Spelling Diagnostics
     starter_verbs = [b.split()[0].lower().strip(".,;:") for b in bullet_lines if b.split()]
     repeated_starters = {k: v for k, v in Counter(starter_verbs).items() if v >= 3}
 
     words_alpha = re.findall(r"\b[a-z]{4,}\b", full_text.lower())
     typos_found = sorted({f"{w} -> {COMMON_TYPOS[w]}" for w in words_alpha if w in COMMON_TYPOS})
 
-    # Metrics, Dates Uniformity, Soft Skills, Leadership & Bias Triggers
     quantified_metrics = list(dict.fromkeys(m.strip() for m in METRIC_REGEX.findall(full_text)))
     date_ranges = DATE_RANGE_REGEX.findall(full_text)
     month_year_dates = MONTH_YEAR_REGEX.findall(full_text)
@@ -410,20 +432,18 @@ def extract_and_parse_cv(content: bytes, file_ext: str, filename: str | None = N
     leadership_hits = list(dict.fromkeys(m.strip() for m in LEADERSHIP_SIGNALS_REGEX.findall(full_text)))
     bias_triggers = [label for label, pat in BIAS_PII_PATTERNS.items() if pat.search(full_text)]
 
-    # Skills Extraction (dedicated section + inline token match)
     raw_skill_tokens: list[str] = []
     for sk_line in detected_sections["skills"]:
         parts = re.split(r"[,|•;/·:]", sk_line)
         for p in parts:
             cleaned = p.strip(" -•*:")
-            if 1 <= len(cleaned) <= 45 and not cleaned.lower().startswith(("skills", "technical", "tools")):
+            if 1 <= len(cleaned) <= 45 and not cleaned.lower().startswith(("skills", "technical", "tools", "core")):
                 raw_skill_tokens.append(cleaned)
 
     combined_exp_lines = detected_sections["experience"] + detected_sections["internships_projects"]
     parsed_experiences = _extract_structured_experiences(combined_exp_lines)
     parsed_educations = _extract_structured_educations(detected_sections["education"])
 
-    # ATS Parse Rate Estimation (percentage of key structured entities resolved cleanly)
     parse_signals = [
         bool(detected_name),
         bool(emails),

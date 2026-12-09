@@ -8,8 +8,10 @@ from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.core.redis import cache_delete_pattern
 from app.core.storage import (
+    delete_candidate_photo,
     delete_resume_from_cloudinary,
     generate_signed_resume_url,
+    upload_candidate_photo,
     upload_resume_to_cloudinary,
 )
 from app.platform.modules.candidate.completeness import calculate_profile_completeness
@@ -56,6 +58,19 @@ def _fire_and_forget_cloudinary_delete(public_id: str | None) -> None:
     asyncio.create_task(_run())
 
 
+def _fire_and_forget_photo_delete(public_id: str | None) -> None:
+    if not public_id:
+        return
+
+    async def _run() -> None:
+        try:
+            await asyncio.to_thread(delete_candidate_photo, public_id)
+        except Exception as exc:
+            logger.warning("Background Cloudinary photo cleanup failed for %s: %s", public_id, exc)
+
+    asyncio.create_task(_run())
+
+
 class CandidateService:
     @staticmethod
     def get_form_options() -> dict:
@@ -67,6 +82,7 @@ class CandidateService:
             "work_modes": WORK_MODES,
             "availability_types": AVAILABILITY_TYPES,
             "accepted_cv_formats": ["PDF", "DOCX"],
+            "accepted_photo_formats": ["PNG", "JPG", "WEBP"],
         }
 
     @staticmethod
@@ -93,6 +109,7 @@ class CandidateService:
             "email": user.email,
             "phone": user.phone,
             "is_contact_verified": user.is_verified,
+            "photo_url": getattr(profile, "photo_url", None),
             "current_city": profile.current_city,
             "headline": profile.headline,
             "about_me": profile.about_me,
@@ -337,6 +354,7 @@ class CandidateService:
         )
         await db.commit()
         await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+        await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
 
         refreshed = await CandidateRepository.get_profile_by_user_id(db, user.id)
         return {
@@ -408,9 +426,67 @@ class CandidateService:
         )
         await db.commit()
         await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+        await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
+        await cache_delete_pattern(f"candidate:ai_match:{profile.id}:*")
 
         refreshed = await CandidateRepository.get_profile_by_user_id(db, user.id)
         return CandidateService._serialize_candidate_self(refreshed, user)
+
+    @staticmethod
+    async def upload_or_replace_photo(db: AsyncSession, user: User, file: UploadFile) -> dict:
+        profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        if not profile:
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
+
+        old_public_id = getattr(profile, "photo_public_id", None)
+        uploaded = await upload_candidate_photo(file=file, candidate_id=str(profile.id))
+
+        profile.photo_public_id = uploaded.public_id
+        profile.photo_url = uploaded.secure_url
+
+        _fire_and_forget_photo_delete(old_public_id)
+
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action="CANDIDATE_PHOTO_UPDATED",
+            resource_type="CANDIDATE_PROFILE",
+            resource_id=profile.id,
+        )
+        await db.commit()
+        await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
+
+        return {
+            "photo_url": profile.photo_url,
+            "message": "Your profile photo has been updated.",
+        }
+
+    @staticmethod
+    async def remove_photo(db: AsyncSession, user: User) -> dict:
+        profile = await CandidateRepository.get_profile_by_user_id(db, user.id)
+        if not profile:
+            raise ResourceNotFoundError("We couldn't find your candidate profile yet.")
+
+        old_public_id = getattr(profile, "photo_public_id", None)
+        if old_public_id:
+            profile.photo_public_id = None
+            profile.photo_url = None
+            _fire_and_forget_photo_delete(old_public_id)
+
+            await log_audit_event(
+                db=db,
+                actor_user_id=user.id,
+                action="CANDIDATE_PHOTO_REMOVED",
+                resource_type="CANDIDATE_PROFILE",
+                resource_id=profile.id,
+            )
+            await db.commit()
+            await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
+
+        return {
+            "photo_url": None,
+            "message": "Your profile photo has been removed.",
+        }
 
     @staticmethod
     async def upload_or_replace_cv(db: AsyncSession, user: User, file: UploadFile) -> dict:
@@ -424,7 +500,6 @@ class CandidateService:
         profile.cv_public_id = uploaded.public_id
         profile.cv_filename = uploaded.original_filename
         profile.cv_uploaded_at = datetime.now(timezone.utc)
-        # Reset stale scores from any previous CV until Works24 Pulse scores the new file
         profile.cv_quality_score = None
         profile.cv_match_score = None
 
@@ -440,6 +515,7 @@ class CandidateService:
         )
         await db.commit()
         await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+        await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
 
         return {
             "filename": profile.cv_filename,
@@ -492,6 +568,7 @@ class CandidateService:
             )
             await db.commit()
             await cache_delete_pattern(f"admin:cv_gov:detail:{profile.id}")
+            await cache_delete_pattern(f"admin:cand_gov:detail:{profile.id}")
 
         return {
             "has_cv": False,

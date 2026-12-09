@@ -12,8 +12,12 @@ from app.admin.modules.candidate_governance.schemas import (
     CandidateProfileModerationRequest,
 )
 from app.admin.modules.candidate_governance.service import CandidateGovernanceService
-from app.admin.modules.employer_governance.schemas import UserAccountStatusRequest
-from app.admin.modules.employer_governance.service import EmployerGovernanceService
+from app.admin.modules.crm_governance.schemas import (
+    PermanentUserDeleteRequest,
+    RevokeSuspensionRequest,
+    UserAccountStatusUpdateRequest,
+)
+from app.admin.modules.crm_governance.service import AdminCrmGovernanceService
 from app.core.database import get_db
 from app.core.redis import cache_delete_pattern
 from app.platform.modules.candidate.tenure_engine import format_tenure_label
@@ -126,15 +130,52 @@ async def moderate_candidate_profile_status(
 @router.patch("/users/{user_id}/status", status_code=status.HTTP_200_OK)
 async def suspend_or_activate_candidate_user(
     user_id: UUID,
-    payload: UserAccountStatusRequest,
-    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
+    payload: UserAccountStatusUpdateRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
     db: AsyncSession = Depends(get_db),
 ):
-    result = await EmployerGovernanceService.update_user_account_status(
+    result = await AdminCrmGovernanceService.update_user_account_status(
         db=db,
         target_user_id=user_id,
-        admin_user=admin_user,
-        payload=payload,
+        new_status=payload.account_status,
+        reason=payload.reason,
+        actor_admin=admin_user,
+    )
+    await cache_delete_pattern("admin:cand_gov:*")
+    return result
+
+
+@router.post("/users/{user_id}/revoke-suspension", status_code=status.HTTP_200_OK)
+async def revoke_candidate_user_suspension(
+    user_id: UUID,
+    payload: RevokeSuspensionRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await AdminCrmGovernanceService.update_user_account_status(
+        db=db,
+        target_user_id=user_id,
+        new_status="ACTIVE",
+        reason=payload.reason,
+        actor_admin=admin_user,
+    )
+    await cache_delete_pattern("admin:cand_gov:*")
+    return result
+
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
+async def permanently_delete_candidate_user(
+    user_id: UUID,
+    payload: PermanentUserDeleteRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    result = await AdminCrmGovernanceService.permanently_delete_user(
+        db=db,
+        target_user_id=user_id,
+        confirm_email=payload.confirm_email,
+        reason=payload.reason,
+        actor_admin=admin_user,
     )
     await cache_delete_pattern("admin:cand_gov:*")
     return result

@@ -45,6 +45,23 @@ async def create_or_update_candidate_profile(
     return await CandidateService.submit_profile(db=db, user=current_user, payload=payload)
 
 
+@router.post("/photo", status_code=status.HTTP_200_OK)
+async def upload_or_replace_candidate_photo(
+    file: UploadFile = File(...),
+    current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_WRITE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await CandidateService.upload_or_replace_photo(db=db, user=current_user, file=file)
+
+
+@router.delete("/photo", status_code=status.HTTP_200_OK)
+async def remove_candidate_photo(
+    current_user: User = Depends(require_candidate_permission(PermissionCode.CANDIDATE_PROFILE_WRITE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await CandidateService.remove_photo(db=db, user=current_user)
+
+
 @router.post("/cv", status_code=status.HTTP_200_OK)
 async def upload_or_replace_candidate_cv(
     file: UploadFile = File(...),

@@ -15,6 +15,7 @@ from app.platform.modules.auth.schemas import (
     PlatformUserSummary,
     ResetPasswordRequest,
     ResetPasswordVerifyResponse,
+    RoleSwitchRequest,
     SendOtpRequest,
     VerifyOtpRequest,
 )
@@ -82,6 +83,20 @@ async def platform_login(
         db=db,
         email=payload.email,
         password=payload.password,
+    )
+
+
+@router.post("/switch-role", response_model=PlatformTokenResponse, status_code=status.HTTP_200_OK)
+async def switch_platform_role(
+    payload: RoleSwitchRequest,
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.switch_role(
+        db=db,
+        user=current_user,
+        target_role=payload.target_role,
+        company_id=payload.company_id,
     )
 
 

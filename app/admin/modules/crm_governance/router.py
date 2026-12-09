@@ -1,24 +1,25 @@
-from app.core.audit import log_audit_event
 from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from app.celery_app import celery_app
-from app.core.redis import get_redis
 
 from app.admin.modules.crm_governance.schemas import (
     InternalStaffCreateRequest,
     InternalStaffRoleUpdateRequest,
+    PermanentUserDeleteRequest,
+    RevokeSuspensionRequest,
     UserAccountStatusUpdateRequest,
 )
 from app.admin.modules.crm_governance.service import AdminCrmGovernanceService
+from app.celery_app import celery_app
+from app.core.audit import log_audit_event
 from app.core.database import get_db
+from app.core.redis import get_redis
 from app.shared.guards.admin_guard import require_admin_permission
 from app.shared.models.audit import AuditLog
 from app.shared.models.user import User
 from app.shared.rbac.constants import PermissionCode
-
 from app.worker.tasks.cleanup_tasks import purge_expired_refresh_tokens
 from app.worker.tasks.digest_tasks import send_daily_candidate_ai_digests
 from app.worker.tasks.job_tasks import auto_expire_past_deadline_jobs
@@ -72,7 +73,10 @@ async def update_internal_staff_role(
 @router.get("/users", status_code=status.HTTP_200_OK)
 async def list_all_users(
     account_status: Literal["ACTIVE", "SUSPENDED", "PENDING_VERIFICATION"] | None = Query(default=None),
-    role: str | None = Query(default=None, description="Filter by role: CANDIDATE, EMPLOYER_ADMIN, RECRUITER, SUPPORT_AGENT, etc."),
+    role: str | None = Query(
+        default=None,
+        description="Filter by role: CANDIDATE, EMPLOYER_ADMIN, RECRUITER, SUPPORT_AGENT, etc.",
+    ),
     q: str | None = Query(default=None, description="Search by email or phone"),
     limit: int = Query(default=25, ge=1, le=100),
     offset: int = Query(default=0, ge=0),
@@ -115,6 +119,40 @@ async def suspend_or_activate_user_account(
     )
 
 
+@router.post("/users/{user_id}/revoke-suspension", status_code=status.HTTP_200_OK)
+async def revoke_user_suspension(
+    user_id: UUID,
+    payload: RevokeSuspensionRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Dedicated Revoke Suspension action restoring ACTIVE status while preserving all profile data."""
+    return await AdminCrmGovernanceService.update_user_account_status(
+        db=db,
+        target_user_id=user_id,
+        new_status="ACTIVE",
+        reason=payload.reason,
+        actor_admin=admin_user,
+    )
+
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
+async def permanently_delete_user_account(
+    user_id: UUID,
+    payload: PermanentUserDeleteRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    """MoM Item 2: Permanent user deletion, separate from account suspension."""
+    return await AdminCrmGovernanceService.permanently_delete_user(
+        db=db,
+        target_user_id=user_id,
+        confirm_email=payload.confirm_email,
+        reason=payload.reason,
+        actor_admin=admin_user,
+    )
+
+
 @router.post("/users/{user_id}/revoke-sessions", status_code=status.HTTP_200_OK)
 async def force_revoke_user_sessions(
     user_id: UUID,
@@ -130,7 +168,7 @@ async def force_revoke_user_sessions(
 @router.get("/audit-logs", status_code=status.HTTP_200_OK)
 async def explore_system_audit_logs(
     actor_user_id: UUID | None = Query(default=None),
-    action: str | None = Query(default=None, description="Filter by action code (e.g., SUPPORT_TICKET_CREATED)"),
+    action: str | None = Query(default=None, description="Filter by action code (e.g., USER_ACCOUNT_SUSPENDED)"),
     resource_type: str | None = Query(default=None),
     limit: int = Query(default=50, ge=1, le=200),
     offset: int = Query(default=0, ge=0),
@@ -174,6 +212,7 @@ async def explore_system_audit_logs(
         ],
     }
 
+
 @router.get("/system/workers", status_code=status.HTTP_200_OK)
 async def get_celery_worker_health(
     _: User = Depends(require_admin_permission(PermissionCode.ADMIN_AUDIT_READ)),
@@ -199,6 +238,7 @@ async def get_celery_worker_health(
         "queue_depths": queues,
         "beat_schedules": list(celery_app.conf.beat_schedule.keys()),
     }
+
 
 @router.post("/system/workers/trigger/{task_alias}", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_scheduled_worker_task(

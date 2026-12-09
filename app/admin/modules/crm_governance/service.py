@@ -1,20 +1,35 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
-from sqlalchemy import func, or_, select, update
+
+from sqlalchemy import delete, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
+from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.core.redis import cache_delete_pattern
 from app.core.security import hash_password
 from app.shared.models.application import JobApplication
-from app.shared.models.audit import AuditLog
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.company import Company, CompanyMember
 from app.shared.models.rbac import Role, UserRoleAssignment
 from app.shared.models.support import SupportTicket
 from app.shared.models.user import RefreshToken, User, UserCredential
 
+logger = logging.getLogger(__name__)
 INTERNAL_STAFF_ROLES = ["SUPER_ADMIN", "SUPPORT_LEAD", "SUPPORT_AGENT"]
+
+
+def _dispatch_email_non_blocking(coro) -> None:
+    task = asyncio.create_task(coro)
+
+    def _on_done(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception():
+            logger.error("Admin governance email notification failed: %s", t.exception())
+
+    task.add_done_callback(_on_done)
 
 
 class AdminCrmGovernanceService:
@@ -111,7 +126,6 @@ class AdminCrmGovernanceService:
         if not new_role:
             raise ResourceNotFoundError(f"Role {new_role_name} not found.")
 
-        # Remove existing global internal staff roles and assign the new role
         existing_assignments = (
             await db.execute(
                 select(UserRoleAssignment)
@@ -128,6 +142,7 @@ class AdminCrmGovernanceService:
         await db.flush()
 
         db.add(UserRoleAssignment(user_id=target_user.id, role_id=new_role.id, company_id=None))
+        await cache_delete_pattern(f"auth:perm:{target_user.id}:*")
         await log_audit_event(
             db=db,
             actor_user_id=actor_admin.id,
@@ -217,7 +232,6 @@ class AdminCrmGovernanceService:
             )
         ).all()
 
-        # Candidate Context
         cand_prof = (
             await db.execute(select(CandidateProfile).where(CandidateProfile.user_id == user.id))
         ).scalar_one_or_none()
@@ -236,12 +250,13 @@ class AdminCrmGovernanceService:
                 "experience_mode": cand_prof.experience_mode,
                 "current_city": cand_prof.current_city,
                 "completeness_score": cand_prof.completeness_score,
-                "cv_quality_score": float(cand_prof.cv_quality_score) if cand_prof.cv_quality_score is not None else None,
+                "cv_quality_score": float(cand_prof.cv_quality_score)
+                if cand_prof.cv_quality_score is not None
+                else None,
                 "cv_match_score": cand_prof.cv_match_score,
                 "total_applications": app_count,
             }
 
-        # Company / Employer / Agency Memberships
         comp_rows = (
             await db.execute(
                 select(Company, CompanyMember.membership_status)
@@ -260,7 +275,6 @@ class AdminCrmGovernanceService:
             for c, m_status in comp_rows
         ]
 
-        # Support Ticket History
         tickets = (
             await db.execute(
                 select(SupportTicket)
@@ -313,11 +327,25 @@ class AdminCrmGovernanceService:
                 code="SELF_SUSPEND_FORBIDDEN",
             )
 
-        user = (await db.execute(select(User).where(User.id == target_user_id))).scalar_one_or_none()
+        cleaned_reason = reason.strip()
+        if len(cleaned_reason) < 5:
+            raise Works24Exception(
+                message="A mandatory reason (at least 5 characters) is required when suspending or reinstating an account.",
+                status_code=400,
+                code="REASON_REQUIRED",
+            )
+
+        user = (
+            await db.execute(select(User).where(User.id == target_user_id).with_for_update())
+        ).scalar_one_or_none()
         if not user:
             raise ResourceNotFoundError("User not found.")
 
+        previous_status = user.account_status
         user.account_status = new_status
+
+        # MoM 1.3: Never delete or alter CandidateProfile / Company data on suspension;
+        # only change account_status and revoke active sessions.
         if new_status == "SUSPENDED":
             await db.execute(
                 update(RefreshToken)
@@ -325,19 +353,144 @@ class AdminCrmGovernanceService:
                 .values(revoked_at=datetime.now(timezone.utc))
             )
 
+        action_code = (
+            "USER_ACCOUNT_SUSPENDED"
+            if new_status == "SUSPENDED"
+            else "USER_SUSPENSION_REVOKED"
+        )
         await log_audit_event(
             db=db,
             actor_user_id=actor_admin.id,
-            action=f"ADMIN_USER_STATUS_{new_status}",
+            action=f"{action_code}: {cleaned_reason[:120]}",
             resource_type="USER",
             resource_id=user.id,
         )
+
+        target_email = user.email
+        target_id = user.id
         await db.commit()
+
+        # Immediately purge auth caches so suspension/reinstatement takes effect across all nodes
+        await cache_delete_pattern(f"auth:user_status:{target_id}")
+        await cache_delete_pattern(f"auth:perm:{target_id}:*")
+
+        # MoM 1.2: Send email notification explaining suspension or reinstatement
+        if new_status == "SUSPENDED" and previous_status != "SUSPENDED":
+            _dispatch_email_non_blocking(
+                send_email(
+                    to_email=target_email,
+                    subject="Important Notice: Your Works24 Account Has Been Suspended",
+                    html_body=(
+                        "<p>Hello,</p>"
+                        "<p>Your Works24 account has been suspended by our administration team.</p>"
+                        f"<p><strong>Reason:</strong> {cleaned_reason}</p>"
+                        "<p>Your existing profile information has been preserved. If you believe this is an error or need assistance, please contact Works24 Customer Support.</p>"
+                    ),
+                )
+            )
+        elif new_status == "ACTIVE" and previous_status == "SUSPENDED":
+            _dispatch_email_non_blocking(
+                send_email(
+                    to_email=target_email,
+                    subject="Your Works24 Account Suspension Has Been Revoked",
+                    html_body=(
+                        "<p>Hello,</p>"
+                        "<p>Good news — the suspension on your Works24 account has been revoked and your account is now active again.</p>"
+                        f"<p><strong>Note:</strong> {cleaned_reason}</p>"
+                        "<p>All of your previously saved profile information remains intact. You can sign in anytime to continue.</p>"
+                    ),
+                )
+            )
+
         return {
-            "user_id": user.id,
-            "email": user.email,
-            "account_status": user.account_status,
-            "reason_logged": reason,
+            "user_id": target_id,
+            "email": target_email,
+            "previous_status": previous_status,
+            "account_status": new_status,
+            "reason_logged": cleaned_reason,
+            "profile_data_preserved": True,
+        }
+
+    @staticmethod
+    async def permanently_delete_user(
+        db: AsyncSession,
+        target_user_id: UUID,
+        confirm_email: str,
+        reason: str,
+        actor_admin: User,
+    ) -> dict:
+        """
+        MoM Item 2: Permanent user deletion, strictly isolated from account suspension.
+        """
+        if target_user_id == actor_admin.id:
+            raise Works24Exception(
+                message="You cannot permanently delete your own Super Admin account.",
+                status_code=400,
+                code="SELF_DELETE_FORBIDDEN",
+            )
+
+        user = (
+            await db.execute(select(User).where(User.id == target_user_id).with_for_update())
+        ).scalar_one_or_none()
+        if not user:
+            raise ResourceNotFoundError("User not found.")
+
+        if user.email.strip().lower() != confirm_email.strip().lower():
+            raise Works24Exception(
+                message="Confirmation email does not match the target user's email address.",
+                status_code=400,
+                code="CONFIRMATION_EMAIL_MISMATCH",
+            )
+
+        # Protect SUPER_ADMIN accounts from permanent deletion via API
+        is_super_admin = (
+            await db.execute(
+                select(UserRoleAssignment.id)
+                .join(Role, Role.id == UserRoleAssignment.role_id)
+                .where(
+                    UserRoleAssignment.user_id == user.id,
+                    Role.name == "SUPER_ADMIN",
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if is_super_admin:
+            raise Works24Exception(
+                message="Super Admin accounts cannot be permanently deleted through this endpoint.",
+                status_code=403,
+                code="SUPER_ADMIN_PROTECTED",
+            )
+
+        deleted_email = user.email
+        deleted_id = user.id
+        cleaned_reason = reason.strip()
+
+        # Clean dependent identity, RBAC, membership, and candidate records atomically
+        await db.execute(delete(RefreshToken).where(RefreshToken.user_id == deleted_id))
+        await db.execute(delete(UserCredential).where(UserCredential.user_id == deleted_id))
+        await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.user_id == deleted_id))
+        await db.execute(delete(CompanyMember).where(CompanyMember.user_id == deleted_id))
+        await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == deleted_id))
+
+        await log_audit_event(
+            db=db,
+            actor_user_id=actor_admin.id,
+            action=f"USER_PERMANENTLY_DELETED ({deleted_email}): {cleaned_reason[:120]}",
+            resource_type="USER",
+            resource_id=None,
+        )
+
+        await db.delete(user)
+        await db.commit()
+
+        await cache_delete_pattern(f"auth:user_status:{deleted_id}")
+        await cache_delete_pattern(f"auth:perm:{deleted_id}:*")
+
+        return {
+            "deleted": True,
+            "user_id": deleted_id,
+            "email": deleted_email,
+            "reason_logged": cleaned_reason,
         }
 
     @staticmethod

@@ -44,7 +44,9 @@ class CandidateProfile(Base):
     cv_quality_score: Mapped[Decimal | None] = mapped_column(Numeric(4, 2), nullable=True)
     cv_match_score: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    # CV & Portfolio Links
+    # Profile Photo, CV & Portfolio Links
+    photo_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    photo_public_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     cv_public_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
     cv_filename: Mapped[str | None] = mapped_column(String(255), nullable=True)
     cv_uploaded_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -187,7 +189,7 @@ class CandidateEducation(Base):
     field_of_study: Mapped[str | None] = mapped_column(String(150), nullable=True)
     graduation_year: Mapped[int] = mapped_column(Integer, nullable=False)
     is_currently_studying: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
-    grade_value: Mapped[str | None] = mapped_column(String(32), nullable=True)  # Asked later only if job requires
+    grade_value: Mapped[str | None] = mapped_column(String(32), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
     profile: Mapped["CandidateProfile"] = relationship(back_populates="educations")

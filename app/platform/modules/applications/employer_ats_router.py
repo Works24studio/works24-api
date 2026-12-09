@@ -15,6 +15,53 @@ from app.shared.rbac.constants import PermissionCode
 router = APIRouter(prefix="/employer", tags=["Employer & Agency ATS Pipeline"])
 
 
+@router.get("/applications", status_code=status.HTTP_200_OK)
+async def list_company_applicants_talent_database(
+    job_id: UUID | None = Query(default=None),
+    status_filter: Literal[
+        "APPLIED", "VIEWED", "SHORTLISTED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED", "REJECTED", "WITHDRAWN"
+    ] | None = Query(default=None, alias="status"),
+    experience_mode: Literal["FRESHER", "EXPERIENCED"] | None = Query(default=None),
+    city: str | None = Query(default=None),
+    min_match_score: int | None = Query(default=None, ge=0, le=100),
+    q: str | None = Query(default=None, description="Search candidate name, email, headline, skill, or job title"),
+    sort_by: Literal["ai_match_score", "applied_at"] = Query(default="ai_match_score"),
+    limit: int = Query(default=25, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+    principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.APPLICATION_REVIEW)),
+    db: AsyncSession = Depends(get_db),
+):
+    """Cross-job Talent & Applicants Database for Recruiters with full profile preview & stage counts."""
+    rows, total, stage_counts = await ApplicationRepository.list_company_applicants_talent_pool(
+        db=db,
+        company_id=principal.company_id,
+        job_id=job_id,
+        status=status_filter,
+        experience_mode=experience_mode,
+        city=city,
+        min_match_score=min_match_score,
+        q=q,
+        sort_by=sort_by,
+        limit=limit,
+        offset=offset,
+    )
+    items = []
+    for app, prof, usr, job in rows:
+        serialized = ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=True)
+        serialized["job_title"] = job.job_title
+        serialized["department"] = job.department
+        serialized["job_location"] = job.job_location
+        items.append(serialized)
+
+    return {
+        "total": total,
+        "limit": limit,
+        "offset": offset,
+        "stage_counts": stage_counts,
+        "items": items,
+    }
+
+
 @router.get("/jobs/{job_id}/applications", status_code=status.HTTP_200_OK)
 async def list_job_applicants_ranked(
     job_id: UUID,
@@ -39,7 +86,7 @@ async def list_job_applicants_ranked(
         sort_by=sort_by,
         limit=limit,
         offset=offset,
-        include_full_profile=False,
+        include_full_profile=True,
     )
     return {
         "job_id": job.id,
@@ -47,7 +94,7 @@ async def list_job_applicants_ranked(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=False) for app, prof, usr in rows],
+        "items": [ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=True) for app, prof, usr in rows],
     }
 
 

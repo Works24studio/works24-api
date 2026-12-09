@@ -44,6 +44,27 @@ class JobRepository:
         return (await db.execute(stmt)).scalar_one_or_none()
 
     @staticmethod
+    async def get_employer_job_status_counts(db: AsyncSession, company_id: UUID) -> dict[str, int]:
+        rows = (
+            await db.execute(
+                select(Job.status, func.count(Job.id))
+                .where(Job.company_id == company_id)
+                .group_by(Job.status)
+            )
+        ).all()
+        counts = {
+            "DRAFT": 0,
+            "PENDING_REVIEW": 0,
+            "PUBLISHED": 0,
+            "REJECTED": 0,
+            "PAUSED": 0,
+            "CLOSED": 0,
+        }
+        for st, cnt in rows:
+            counts[st] = int(cnt)
+        return counts
+
+    @staticmethod
     async def list_employer_jobs(
         db: AsyncSession,
         company_id: UUID,
@@ -55,16 +76,20 @@ class JobRepository:
         if status:
             filters.append(Job.status == status)
 
-        total = (await db.execute(select(func.count(Job.id)).where(*filters))).scalar_one()
+        total_expr = func.count(Job.id).over().label("total_count")
         stmt = (
-            select(Job)
+            select(Job, total_expr)
             .options(selectinload(Job.company), selectinload(Job.client_company))
             .where(*filters)
             .order_by(Job.updated_at.desc())
             .limit(limit)
             .offset(offset)
         )
-        return list((await db.execute(stmt)).scalars().all()), total
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return [], 0
+        total = int(rows[0][1])
+        return [r[0] for r in rows], total
 
     @staticmethod
     async def search_public_published_jobs(
@@ -89,10 +114,10 @@ class JobRepository:
             filters.append(
                 or_(
                     Job.job_title.ilike(term),
-                    Job.job_description.ilike(term),
                     Job.department.ilike(term),
                     cast(Job.target_skills, String).ilike(term),
                     Company.name.ilike(term),
+                    Job.job_description.ilike(term),
                 )
             )
         if location:
@@ -114,15 +139,9 @@ class JobRepository:
         if min_salary_lpa is not None:
             filters.append(Job.salary_max_lpa >= min_salary_lpa)
 
-        count_stmt = (
-            select(func.count(Job.id))
-            .join(Company, Company.id == Job.company_id)
-            .where(*filters)
-        )
-        total = (await db.execute(count_stmt)).scalar_one()
-
+        total_expr = func.count(Job.id).over().label("total_count")
         stmt = (
-            select(Job)
+            select(Job, total_expr)
             .join(Company, Company.id == Job.company_id)
             .options(selectinload(Job.company), selectinload(Job.client_company))
             .where(*filters)
@@ -130,7 +149,11 @@ class JobRepository:
             .limit(limit)
             .offset(offset)
         )
-        return list((await db.execute(stmt)).scalars().all()), total
+        rows = (await db.execute(stmt)).all()
+        if not rows:
+            return [], 0
+        total = int(rows[0][1])
+        return [r[0] for r in rows], total
 
     @staticmethod
     async def get_public_job_by_id(db: AsyncSession, job_id: UUID) -> Job | None:
@@ -150,7 +173,6 @@ class JobRepository:
     async def get_candidate_job_flags(
         db: AsyncSession, candidate_profile_id: UUID, job_ids: list[UUID]
     ) -> tuple[set[UUID], set[UUID]]:
-        """Batch-fetches saved and applied job IDs in two lightweight indexed queries."""
         if not job_ids:
             return set(), set()
 

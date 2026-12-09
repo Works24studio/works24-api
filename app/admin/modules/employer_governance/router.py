@@ -12,6 +12,8 @@ from app.admin.modules.employer_governance.schemas import (
     AgencyClientVerificationRequest,
     AuditLogResponse,
     CompanyVerificationRequest,
+    PermanentUserDeleteRequest,
+    RevokeSuspensionRequest,
     UserAccountStatusRequest,
 )
 from app.admin.modules.employer_governance.service import EmployerGovernanceService
@@ -118,6 +120,36 @@ async def suspend_or_activate_user(
     db: AsyncSession = Depends(get_db),
 ):
     return await EmployerGovernanceService.update_user_account_status(
+        db=db,
+        target_user_id=user_id,
+        admin_user=admin_user,
+        payload=payload,
+    )
+
+
+@router.post("/users/{user_id}/revoke-suspension", status_code=status.HTTP_200_OK)
+async def revoke_user_suspension(
+    user_id: UUID,
+    payload: RevokeSuspensionRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USERS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await EmployerGovernanceService.update_user_account_status(
+        db=db,
+        target_user_id=user_id,
+        admin_user=admin_user,
+        payload=UserAccountStatusRequest(account_status="ACTIVE", reason=payload.reason),
+    )
+
+
+@router.delete("/users/{user_id}", status_code=status.HTTP_200_OK)
+async def permanently_delete_user(
+    user_id: UUID,
+    payload: PermanentUserDeleteRequest,
+    admin_user: User = Depends(require_admin_permission(PermissionCode.ADMIN_USER_STATUS_MANAGE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await EmployerGovernanceService.permanently_delete_user(
         db=db,
         target_user_id=user_id,
         admin_user=admin_user,

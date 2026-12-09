@@ -1,4 +1,3 @@
-# app/platform/modules/jobs/employer_router.py
 from typing import Literal
 from uuid import UUID
 from fastapi import APIRouter, Depends, Query, status
@@ -125,10 +124,12 @@ async def list_company_jobs(
     jobs, total = await JobRepository.list_employer_jobs(
         db=db, company_id=principal.company_id, status=status_filter, limit=limit, offset=offset
     )
+    status_counts = await JobRepository.get_employer_job_status_counts(db=db, company_id=principal.company_id)
     return {
         "total": total,
         "limit": limit,
         "offset": offset,
+        "status_counts": status_counts,
         "items": [JobService.serialize_employer_job(j) for j in jobs],
     }
 

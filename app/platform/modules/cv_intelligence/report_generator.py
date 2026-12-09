@@ -1,10 +1,143 @@
+import io
+import os
 import textwrap
 from datetime import datetime, timezone
+from pathlib import Path
+
+from reportlab.lib import colors
+from reportlab.lib.enums import TA_LEFT, TA_RIGHT
+from reportlab.lib.pagesizes import A4
+from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
+from reportlab.lib.units import mm
+from reportlab.platypus import (
+    Image,
+    Paragraph,
+    SimpleDocTemplate,
+    Spacer,
+    Table,
+    TableStyle,
+)
+
+# Brand Palette
+W24_NAVY = colors.HexColor("#041E42")
+W24_NAVY_LIGHT = colors.HexColor("#EEF2F7")
+W24_GOLD = colors.HexColor("#C69749")
+W24_GOLD_SOFT = colors.HexColor("#FBF7F0")
+W24_BORDER = colors.HexColor("#CBD5E1")
+W24_TEXT = colors.HexColor("#0F172A")
+W24_MUTED = colors.HexColor("#475569")
+W24_GREEN = colors.HexColor("#15803D")
+W24_GREEN_BG = colors.HexColor("#DCFCE7")
+W24_AMBER = colors.HexColor("#B45309")
+W24_AMBER_BG = colors.HexColor("#FEF3C7")
+W24_RED = colors.HexColor("#B91C1C")
+W24_RED_BG = colors.HexColor("#FEE2E2")
 
 
-def _pdf_escape(text: str) -> str:
-    ascii_safe = text.encode("latin-1", errors="replace").decode("latin-1")
-    return ascii_safe.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+def _resolve_logo_path() -> str | None:
+    """Finds the Works24 logo PNG in standard backend or sibling public folders."""
+    base_dir = Path(__file__).resolve().parents[4]
+    candidates = [
+        base_dir / "app" / "assets" / "logo.png",
+        base_dir / "static" / "logo.png",
+        base_dir.parent / "frontend" / "public" / "logo.png",
+        Path("app/assets/logo.png"),
+        Path("static/logo.png"),
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return None
+
+
+def _esc(val: str | None) -> str:
+    if not val:
+        return ""
+    return (
+        str(val)
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+    )
+
+
+def _draw_page_chrome(canvas, doc):
+    """Draws the branded top stamp bar (with logo) on Page 1 and clean footer on every page."""
+    canvas.saveState()
+    page_w, page_h = A4
+
+    if doc.page == 1:
+        # Midnight Navy Top Banner
+        banner_h = 26 * mm
+        canvas.setFillColor(W24_NAVY)
+        canvas.rect(0, page_h - banner_h, page_w, banner_h, stroke=0, fill=1)
+
+        # Champagne Gold Accent Strip
+        canvas.setFillColor(W24_GOLD)
+        canvas.rect(0, page_h - banner_h - 1.5 * mm, page_w, 1.5 * mm, stroke=0, fill=1)
+
+        # White Logo Stamp Container at Top-Left
+        logo_x = 15 * mm
+        logo_y = page_h - banner_h + 4 * mm
+        logo_box_w = 38 * mm
+        logo_box_h = 18 * mm
+        canvas.setFillColor(colors.white)
+        canvas.roundRect(logo_x, logo_y, logo_box_w, logo_box_h, 4, stroke=0, fill=1)
+
+        logo_path = _resolve_logo_path()
+        if logo_path:
+            try:
+                canvas.drawImage(
+                    logo_path,
+                    logo_x + 2 * mm,
+                    logo_y + 2 * mm,
+                    width=logo_box_w - 4 * mm,
+                    height=logo_box_h - 4 * mm,
+                    preserveAspectRatio=True,
+                    anchor="c",
+                    mask="auto",
+                )
+            except Exception:
+                canvas.setFillColor(W24_NAVY)
+                canvas.setFont("Helvetica-Bold", 12)
+                canvas.drawString(logo_x + 4 * mm, logo_y + 6 * mm, "WORKS24")
+        else:
+            canvas.setFillColor(W24_NAVY)
+            canvas.setFont("Helvetica-Bold", 12)
+            canvas.drawString(logo_x + 4 * mm, logo_y + 6 * mm, "WORKS24")
+
+        # Title & Subtitle on Right Side of Header Banner
+        canvas.setFillColor(colors.white)
+        canvas.setFont("Helvetica-Bold", 14)
+        canvas.drawRightString(page_w - 15 * mm, page_h - 12 * mm, "WORKS24 PULSE")
+        canvas.setFillColor(W24_GOLD)
+        canvas.setFont("Helvetica-Bold", 9)
+        canvas.drawRightString(page_w - 15 * mm, page_h - 18.5 * mm, "EXECUTIVE RESUME & READINESS REPORT")
+    else:
+        # Subtle running header on pages 2+
+        canvas.setStrokeColor(W24_BORDER)
+        canvas.setLineWidth(0.6)
+        canvas.line(15 * mm, page_h - 13 * mm, page_w - 15 * mm, page_h - 13 * mm)
+        canvas.setFillColor(W24_NAVY)
+        canvas.setFont("Helvetica-Bold", 8.5)
+        canvas.drawString(15 * mm, page_h - 10.5 * mm, "WORKS24 PULSE — RESUME AUDIT REPORT")
+        canvas.setFillColor(W24_MUTED)
+        canvas.setFont("Helvetica", 8)
+        canvas.drawRightString(page_w - 15 * mm, page_h - 10.5 * mm, "works24.in")
+
+    # Footer on every page
+    canvas.setStrokeColor(W24_BORDER)
+    canvas.setLineWidth(0.5)
+    canvas.line(15 * mm, 14 * mm, page_w - 15 * mm, 14 * mm)
+    canvas.setFillColor(W24_MUTED)
+    canvas.setFont("Helvetica", 7.5)
+    canvas.drawString(
+        15 * mm,
+        9.5 * mm,
+        "Generated by Works24 (works24.in) · VAM Capital Advisors Private Limited",
+    )
+    canvas.drawRightString(page_w - 15 * mm, 9.5 * mm, f"Page {doc.page}")
+    canvas.restoreState()
 
 
 def build_pulse_audit_pdf(
@@ -14,113 +147,243 @@ def build_pulse_audit_pdf(
     sync_report: dict | None = None,
 ) -> bytes:
     """
-    Builds a crisp, multi-page Works24 Pulse Resume Audit Report PDF natively
-    with 7-Pillar scorecard, priority fixes, and side-by-side AI bullet rewrites.
+    Generates a professionally formatted, multi-section Works24 Pulse Audit Report PDF
+    with the Works24 logo stamped at the top, executive KPI summary cards,
+    structured 7-Pillar / 26-Check table, and tailored before/after bullet rewrites.
     """
+    buffer = io.BytesIO()
+    doc = SimpleDocTemplate(
+        buffer,
+        pagesize=A4,
+        leftMargin=15 * mm,
+        rightMargin=15 * mm,
+        topMargin=32 * mm,
+        bottomMargin=20 * mm,
+        title=f"Works24 Pulse Report - {candidate_name}",
+        author="Works24",
+    )
+
+    styles = getSampleStyleSheet()
+    style_h1 = ParagraphStyle(
+        "W24H1",
+        parent=styles["Heading1"],
+        fontName="Helvetica-Bold",
+        fontSize=12.5,
+        textColor=W24_NAVY,
+        spaceBefore=8,
+        spaceAfter=4,
+    )
+    style_meta = ParagraphStyle(
+        "W24Meta",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=9,
+        leading=13,
+        textColor=W24_MUTED,
+    )
+    style_body = ParagraphStyle(
+        "W24Body",
+        parent=styles["Normal"],
+        fontName="Helvetica",
+        fontSize=8.8,
+        leading=12.5,
+        textColor=W24_TEXT,
+    )
+    style_bold = ParagraphStyle(
+        "W24Bold",
+        parent=styles["Normal"],
+        fontName="Helvetica-Bold",
+        fontSize=9,
+        leading=12.5,
+        textColor=W24_NAVY,
+    )
+
     generated_at = datetime.now(timezone.utc).strftime("%d %b %Y, %H:%M UTC")
     score_100 = quality_report.get("overall_score_100", 0)
     score_10 = quality_report.get("total_score", 0.0)
     parse_rate = quality_report.get("ats_parse_rate", 0)
     persona = quality_report.get("detected_persona", "CANDIDATE").replace("_", " ").title()
     peer_bench = quality_report.get("peer_benchmark", "")
+    sync_pct = sync_report.get("match_percentage") if sync_report else None
 
-    lines: list[tuple[str, int, str]] = [
-        ("WORKS24 PULSE - EXECUTIVE RESUME & ATS AUDIT REPORT", 15, "BOLD"),
-        (f"Candidate: {candidate_name}  |  File: {cv_filename}", 10, "REG"),
-        (f"Generated: {generated_at}  |  Track: {persona}", 9, "REG"),
-        ("-" * 92, 9, "REG"),
-        (f"OVERALL PULSE SCORE: {score_100}/100 ({score_10}/10)   |   ATS PARSE RATE: {parse_rate}%", 12, "BOLD"),
-        (f"Peer Standing: {peer_bench}", 10, "REG"),
+    story: list = []
+
+    # Candidate Identity Card
+    meta_table = Table(
+        [
+            [
+                Paragraph(f"<b>Candidate:</b> {_esc(candidate_name)}", style_body),
+                Paragraph(f"<b>Generated:</b> {_esc(generated_at)}", style_body),
+            ],
+            [
+                Paragraph(f"<b>Resume File:</b> {_esc(cv_filename)}", style_body),
+                Paragraph(f"<b>Career Track:</b> {_esc(persona)}", style_body),
+            ],
+        ],
+        colWidths=[105 * mm, 75 * mm],
+    )
+    meta_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), W24_NAVY_LIGHT),
+                ("BOX", (0, 0), (-1, -1), 0.75, W24_BORDER),
+                ("INNERGRID", (0, 0), (-1, -1), 0.4, W24_BORDER),
+                ("TOPPADDING", (0, 0), (-1, -1), 6),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 6),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    story.append(meta_table)
+    story.append(Spacer(1, 5 * mm))
+
+    # Executive KPI Scorecards (3 Columns)
+    sync_display = f"{sync_pct}%" if sync_pct is not None else "Pending Sync"
+    kpi_data = [
+        [
+            Paragraph("<b>OVERALL PULSE SCORE</b>", ParagraphStyle("k1", fontSize=7.5, textColor=W24_MUTED)),
+            Paragraph("<b>READABILITY RATE</b>", ParagraphStyle("k2", fontSize=7.5, textColor=W24_MUTED)),
+            Paragraph("<b>PROFILE SYNC MATCH</b>", ParagraphStyle("k3", fontSize=7.5, textColor=W24_MUTED)),
+        ],
+        [
+            Paragraph(f"<b>{score_100}/100</b> <font size='10' color='#475569'>({score_10}/10)</font>", ParagraphStyle("v1", fontSize=15, textColor=W24_NAVY)),
+            Paragraph(f"<b>{parse_rate}%</b>", ParagraphStyle("v2", fontSize=15, textColor=W24_NAVY)),
+            Paragraph(f"<b>{_esc(sync_display)}</b>", ParagraphStyle("v3", fontSize=15, textColor=W24_NAVY)),
+        ],
+        [
+            Paragraph(_esc(peer_bench), style_meta),
+            Paragraph("Clean structured text extraction", style_meta),
+            Paragraph(_esc((sync_report or {}).get("header_badge", "Run CV Sync to align profile")), style_meta),
+        ],
+    ]
+    kpi_table = Table(kpi_data, colWidths=[60 * mm, 60 * mm, 60 * mm])
+    kpi_table.setStyle(
+        TableStyle(
+            [
+                ("BACKGROUND", (0, 0), (-1, -1), W24_GOLD_SOFT),
+                ("BOX", (0, 0), (-1, -1), 1.0, W24_GOLD),
+                ("INNERGRID", (0, 0), (-1, -1), 0.5, W24_GOLD),
+                ("TOPPADDING", (0, 0), (-1, -1), 5),
+                ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                ("LEFTPADDING", (0, 0), (-1, -1), 8),
+                ("RIGHTPADDING", (0, 0), (-1, -1), 8),
+            ]
+        )
+    )
+    story.append(kpi_table)
+    story.append(Spacer(1, 5 * mm))
+
+    # Section 1: 7-Pillar Diagnostic Breakdown Table
+    story.append(Paragraph("1. 7-PILLAR DIAGNOSTIC SCORECARD (26 CHECKS)", style_h1))
+
+    table_rows = [
+        [
+            Paragraph("<b>Check & Pillar</b>", ParagraphStyle("th", fontSize=8.5, textColor=colors.white)),
+            Paragraph("<b>Status</b>", ParagraphStyle("th", fontSize=8.5, textColor=colors.white)),
+            Paragraph("<b>Score</b>", ParagraphStyle("th", fontSize=8.5, textColor=colors.white)),
+            Paragraph("<b>Diagnostic Finding & Recommended Fix</b>", ParagraphStyle("th", fontSize=8.5, textColor=colors.white)),
+        ]
+    ]
+    row_styles: list = [
+        ("BACKGROUND", (0, 0), (-1, 0), W24_NAVY),
+        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
+        ("VALIGN", (0, 0), (-1, -1), "TOP"),
+        ("GRID", (0, 0), (-1, -1), 0.5, W24_BORDER),
+        ("TOPPADDING", (0, 0), (-1, -1), 5),
+        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+        ("LEFTPADDING", (0, 0), (-1, -1), 6),
+        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
     ]
 
-    if sync_report and sync_report.get("match_percentage") is not None:
-        lines.append(
-            (f"Works24 Profile Sync Match: {sync_report['match_percentage']}% ({sync_report.get('header_badge', '')})", 10, "BOLD")
-        )
-
-    lines.append(("", 9, "REG"))
-    lines.append(("1. 7-PILLAR DIAGNOSTIC SCORECARD (26 CHECKS)", 12, "BOLD"))
-    lines.append(("-" * 92, 9, "REG"))
-
+    row_idx = 1
     for pillar in quality_report.get("pillars", []):
-        lines.append(
-            (f"[{pillar['percentage']}%] {pillar['title']} ({pillar['score']}/{pillar['max_score']} pts)", 10, "BOLD")
+        # Pillar subheader row
+        table_rows.append(
+            [
+                Paragraph(
+                    f"<b>{_esc(pillar['title'].upper())} — {pillar['percentage']}% ({pillar['score']}/{pillar['max_score']} pts)</b>",
+                    ParagraphStyle("ps", fontSize=8.5, textColor=W24_NAVY),
+                ),
+                "",
+                "",
+                "",
+            ]
         )
-        for chk in pillar.get("checks", []):
-            status_tag = chk["status"]
-            summary = f"   - [{status_tag}] {chk['label']} ({chk['score']}/{chk['max_score']}): {chk['finding']}"
-            for wrapped in textwrap.wrap(summary, width=92):
-                lines.append((wrapped, 9, "REG"))
-            if chk.get("recommendation") and status_tag != "PASS":
-                for wrapped in textwrap.wrap(f"       Fix: {chk['recommendation']}", width=90):
-                    lines.append((wrapped, 9, "REG"))
+        row_styles.append(("SPAN", (0, row_idx), (-1, row_idx)))
+        row_styles.append(("BACKGROUND", (0, row_idx), (-1, row_idx), W24_NAVY_LIGHT))
+        row_idx += 1
 
+        for chk in pillar.get("checks", []):
+            st = chk.get("status", "PASS")
+            if st == "PASS":
+                st_color, st_bg = W24_GREEN, W24_GREEN_BG
+            elif st == "WARNING":
+                st_color, st_bg = W24_AMBER, W24_AMBER_BG
+            else:
+                st_color, st_bg = W24_RED, W24_RED_BG
+
+            detail_html = _esc(chk.get("finding", ""))
+            if chk.get("recommendation") and st != "PASS":
+                detail_html += f"<br/><b>Fix:</b> {_esc(chk['recommendation'])}"
+
+            table_rows.append(
+                [
+                    Paragraph(_esc(chk.get("label", "")), style_body),
+                    Paragraph(f"<b>{st}</b>", ParagraphStyle("st", fontSize=7.8, textColor=st_color)),
+                    Paragraph(f"{chk.get('score', 0)}/{chk.get('max_score', 0)}", style_body),
+                    Paragraph(detail_html, style_body),
+                ]
+            )
+            row_styles.append(("BACKGROUND", (1, row_idx), (1, row_idx), st_bg))
+            row_idx += 1
+
+    diag_table = Table(table_rows, colWidths=[42 * mm, 21 * mm, 18 * mm, 99 * mm], repeatRows=1)
+    diag_table.setStyle(TableStyle(row_styles))
+    story.append(diag_table)
+
+    # Section 2: Tailored Bullet-by-Bullet Rewrites
     rewrites = quality_report.get("bullet_rewrites", [])
     if rewrites:
-        lines.append(("", 9, "REG"))
-        lines.append(("2. AI QUANTIFIED BULLET REWRITE SUGGESTIONS", 12, "BOLD"))
-        lines.append(("-" * 92, 9, "REG"))
+        story.append(Spacer(1, 6 * mm))
+        story.append(Paragraph("2. TAILORED LINE-BY-LINE RESUME IMPROVEMENTS", style_h1))
         for idx, rw in enumerate(rewrites, start=1):
-            for w in textwrap.wrap(f"{idx}. Before: {rw.get('original_bullet', '')}", width=92):
-                lines.append((w, 9, "REG"))
-            for w in textwrap.wrap(f"   After : {rw.get('improved_bullet', '')}", width=92):
-                lines.append((w, 9, "BOLD"))
-            for w in textwrap.wrap(f"   Why   : {rw.get('reason', '')}", width=92):
-                lines.append((w, 8, "REG"))
-            lines.append(("", 6, "REG"))
-
-    lines.append(("-" * 92, 9, "REG"))
-    lines.append(("Powered by Works24 Pulse (works24.in) - VAM Capital Advisors Private Limited", 8, "REG"))
-
-    # Paginate into 52 lines per A4 page
-    page_chunks = [lines[i : i + 50] for i in range(0, len(lines), 50)] or [[("No report data.", 10, "REG")]]
-
-    objects: list[bytes] = []
-    # 1: Catalog, 2: Pages, 3: Helvetica, 4: Helvetica-Bold
-    objects.append(b"<< /Type /Catalog /Pages 2 0 R >>")
-    page_obj_nums = [5 + i * 2 for i in range(len(page_chunks))]
-    kids_str = " ".join(f"{n} 0 R" for n in page_obj_nums)
-    objects.append(f"<< /Type /Pages /Kids [{kids_str}] /Count {len(page_chunks)} >>".encode("latin-1"))
-    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>")
-    objects.append(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>")
-
-    for chunk in page_chunks:
-        stream_cmds = ["BT", "/F2 12 Tf", "42 795 Td"]
-        y_cursor = 795
-        for text_val, font_size, style in chunk:
-            font_ref = "/F2" if style == "BOLD" else "/F1"
-            step = font_size + 4
-            stream_cmds.append(f"{font_ref} {font_size} Tf")
-            stream_cmds.append(f"({_pdf_escape(text_val)}) Tj")
-            stream_cmds.append(f"0 -{step} Td")
-            y_cursor -= step
-        stream_cmds.append("ET")
-        raw_stream = "\n".join(stream_cmds).encode("latin-1")
-        content_obj_num = len(objects) + 2
-        objects.append(
-            f"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents {content_obj_num} 0 R >>".encode(
-                "latin-1"
+            mistake_txt = rw.get("mistake_identified") or rw.get("reason", "")
+            card_rows = [
+                [
+                    Paragraph(
+                        f"<b>Line #{idx} — Issue Found:</b> {_esc(mistake_txt)}",
+                        ParagraphStyle("rw_h", fontSize=8.5, textColor=W24_AMBER),
+                    )
+                ],
+                [
+                    Paragraph(f"<b>Original Line:</b> {_esc(rw.get('original_bullet', ''))}", style_body)
+                ],
+                [
+                    Paragraph(
+                        f"<b>Improved Version:</b> <font color='#041E42'><b>{_esc(rw.get('improved_bullet', ''))}</b></font>",
+                        style_body,
+                    )
+                ],
+            ]
+            rw_card = Table(card_rows, colWidths=[180 * mm])
+            rw_card.setStyle(
+                TableStyle(
+                    [
+                        ("BACKGROUND", (0, 0), (-1, 0), W24_AMBER_BG),
+                        ("BACKGROUND", (0, 1), (-1, 1), colors.white),
+                        ("BACKGROUND", (0, 2), (-1, 2), W24_GOLD_SOFT),
+                        ("BOX", (0, 0), (-1, -1), 0.75, W24_BORDER),
+                        ("INNERGRID", (0, 0), (-1, -1), 0.4, W24_BORDER),
+                        ("TOPPADDING", (0, 0), (-1, -1), 5),
+                        ("BOTTOMPADDING", (0, 0), (-1, -1), 5),
+                        ("LEFTPADDING", (0, 0), (-1, -1), 7),
+                        ("RIGHTPADDING", (0, 0), (-1, -1), 7),
+                    ]
+                )
             )
-        )
-        objects.append(
-            f"<< /Length {len(raw_stream)} >>\nstream\n".encode("latin-1") + raw_stream + b"\nendstream"
-        )
+            story.append(rw_card)
+            story.append(Spacer(1, 3 * mm))
 
-    buf = bytearray(b"%PDF-1.4\n")
-    offsets: list[int] = [0]
-    for idx, obj_bytes in enumerate(objects, start=1):
-        offsets.append(len(buf))
-        buf.extend(f"{idx} 0 obj\n".encode("latin-1"))
-        buf.extend(obj_bytes)
-        buf.extend(b"\nendobj\n")
-
-    xref_pos = len(buf)
-    buf.extend(f"xref\n0 {len(objects) + 1}\n".encode("latin-1"))
-    buf.extend(b"0000000000 65535 f \n")
-    for off in offsets[1:]:
-        buf.extend(f"{off:010d} 00000 n \n".encode("latin-1"))
-
-    buf.extend(
-        f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("latin-1")
-    )
-    return bytes(buf)
+    doc.build(story, onFirstPage=_draw_page_chrome, onLaterPages=_draw_page_chrome)
+    return buffer.getvalue()

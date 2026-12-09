@@ -10,11 +10,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.database import get_db
 from app.core.exceptions import (
     AccountSuspendedError,
+    EmployerRegistrationRequiredError,
     InvalidCredentialsError,
     PermissionDeniedError,
 )
 from app.core.redis import cache_get_json, cache_set_json
 from app.core.security import decode_access_token
+from app.shared.models.company import CompanyMember
 from app.shared.models.user import User
 from app.shared.rbac.constants import PermissionCode
 from app.shared.rbac.service import PermissionService
@@ -46,9 +48,16 @@ async def get_current_platform_user(
     except (ValueError, TypeError) as exc:
         raise InvalidCredentialsError("Your session has expired. Please sign in again.") from exc
 
+    status_cache_key = f"auth:user_status:{user_id}"
+    cached_status = await cache_get_json(status_cache_key)
+    if cached_status == "SUSPENDED":
+        raise AccountSuspendedError()
+
     user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
     if not user:
         raise InvalidCredentialsError("We couldn't find your account. Please sign in again.")
+
+    await cache_set_json(status_cache_key, user.account_status, ttl_seconds=60)
 
     if user.account_status != "ACTIVE":
         raise AccountSuspendedError()
@@ -88,7 +97,21 @@ def require_company_permission(permission: PermissionCode) -> Callable:
         db: AsyncSession = Depends(get_db),
     ) -> CompanyScopedPrincipal:
         if not x_company_id:
+            # Check if this user has ANY registered employer workspace before asking them to select one
+            has_any_company = (
+                await db.execute(
+                    select(CompanyMember.id)
+                    .where(
+                        CompanyMember.user_id == user.id,
+                        CompanyMember.membership_status == "ACTIVE",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if not has_any_company:
+                raise EmployerRegistrationRequiredError()
             raise PermissionDeniedError("Please select your active company or agency workspace to continue.")
+
         try:
             company_uuid = UUID(x_company_id)
         except ValueError as exc:
@@ -106,6 +129,18 @@ def require_company_permission(permission: PermissionCode) -> Callable:
             company_id=company_uuid,
         )
         if not allowed:
+            has_any_company = (
+                await db.execute(
+                    select(CompanyMember.id)
+                    .where(
+                        CompanyMember.user_id == user.id,
+                        CompanyMember.membership_status == "ACTIVE",
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if not has_any_company:
+                raise EmployerRegistrationRequiredError()
             raise PermissionDeniedError("You don't have permission for this action in the selected workspace.")
 
         await cache_set_json(perm_cache_key, True, ttl_seconds=60)
