@@ -58,6 +58,7 @@ class EngagementService:
                 "message": "Your note for this saved job has been updated.",
                 "saved_job_id": existing.id,
                 "job_id": job_id,
+                "is_saved": True,
             }
 
         job = await JobRepository.get_public_job_by_id(db, job_id)
@@ -76,6 +77,7 @@ class EngagementService:
             "message": "Saved to your bookmarked jobs.",
             "saved_job_id": bookmark.id,
             "job_id": job.id,
+            "is_saved": True,
         }
 
     @staticmethod
@@ -92,13 +94,17 @@ class EngagementService:
                 )
             )
         ).scalar_one_or_none()
-        if not bookmark:
-            raise ResourceNotFoundError("That job isn't in your saved bookmarks.")
 
-        await db.delete(bookmark)
-        await db.commit()
-        await EngagementService._invalidate_candidate_engagement_cache(profile.id)
-        return {"message": "Removed from your saved jobs.", "job_id": job_id}
+        if bookmark:
+            await db.delete(bookmark)
+            await db.commit()
+            await EngagementService._invalidate_candidate_engagement_cache(profile.id)
+
+        return {
+            "message": "Removed from your saved jobs.",
+            "job_id": job_id,
+            "is_saved": False,
+        }
 
     @staticmethod
     async def list_saved_jobs_enriched(
