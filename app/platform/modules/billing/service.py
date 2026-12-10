@@ -58,6 +58,15 @@ def _compute_coupon_discount(coupon: PromoCoupon, base_amount: Decimal) -> Decim
     return min(base_amount, discount).quantize(Decimal("0.01"))
 
 
+def _build_cashfree_notify_url() -> str:
+    portal_url = (settings.EMPLOYER_PORTAL_URL or "").rstrip("/")
+    if "works24-frontend.vercel.app" in portal_url:
+        api_root = portal_url.replace("works24-frontend.vercel.app", "works24-api.onrender.com")
+    else:
+        api_root = portal_url
+    return f"{api_root}{settings.API_V1_PREFIX}/webhooks/cashfree"
+
+
 class PlatformBillingService:
     @staticmethod
     async def list_plans(db: AsyncSession, company_id: UUID | None = None) -> dict:
@@ -103,10 +112,6 @@ class PlatformBillingService:
         plan_code: str | None = None,
         billing_cycle: str = "MONTHLY",
     ) -> dict:
-        """
-        Returns active, non-suspended, non-deleted, unredeemed coupons that have
-        show_at_checkout=True so the checkout page can prompt the user to apply them.
-        """
         cycle = (billing_cycle or "MONTHLY").upper()
         if cycle == "TRIAL" or (plan_code and plan_code.upper() == "TRIAL_1"):
             return {"items": [], "best_coupon_code": None}
@@ -280,7 +285,6 @@ class PlatformBillingService:
                     code="COUPON_MIN_ORDER",
                 )
 
-            # Strict one-time usage check per user AND per company
             already_used = (
                 await db.execute(
                     select(PromoCouponRedemption.id)
@@ -347,7 +351,6 @@ class PlatformBillingService:
                 raise Works24Exception(message=err_msg, status_code=400, code="INVALID_GSTIN")
             state_code = normalized_gstin[:2]
 
-        # Upsert Company GST & Billing Address Profile
         gst_profile = (
             await db.execute(select(CompanyGstProfile).where(CompanyGstProfile.company_id == company_id))
         ).scalar_one_or_none()
@@ -409,7 +412,7 @@ class PlatformBillingService:
         await db.flush()
 
         return_url = f"{settings.EMPLOYER_PORTAL_URL}/employer/billing/callback?order_id={cashfree_order_id}"
-        notify_url = f"{settings.EMPLOYER_PORTAL_URL.replace('works24-frontend.vercel.app', 'works24-api.onrender.com')}/api/v1/webhooks/cashfree"
+        notify_url = _build_cashfree_notify_url()
 
         cf_order = await CashfreeClient.create_order(
             order_id=cashfree_order_id,
@@ -451,11 +454,6 @@ class PlatformBillingService:
         cashfree_payment_id: str | None = None,
         gateway_payload: dict | None = None,
     ) -> BillingPayment:
-        """
-        Idempotent settlement: locks BillingPayment row, records one-time coupon redemption,
-        activates subscription/trial, credits wallet, generates VAM B2B/B2C Tax Invoice PDF,
-        and dispatches email.
-        """
         payment = (
             await db.execute(
                 select(BillingPayment)
@@ -478,7 +476,6 @@ class PlatformBillingService:
         if gateway_payload:
             payment.gateway_payload_json = gateway_payload
 
-        # Atomically record one-time coupon redemption & increment usage counter
         if payment.coupon_id:
             coupon = (
                 await db.execute(
@@ -510,7 +507,6 @@ class PlatformBillingService:
                     )
                     coupon.used_count += 1
 
-        # Expire any prior active/trial subscriptions for this company
         prior_subs = (
             await db.execute(
                 select(CompanySubscription).where(
@@ -555,7 +551,6 @@ class PlatformBillingService:
         await db.flush()
         payment.subscription_id = sub.id
 
-        # Credit Company Wallet
         wallet = (
             await db.execute(
                 select(CompanyCreditWallet).where(CompanyCreditWallet.company_id == payment.company_id)
@@ -592,7 +587,6 @@ class PlatformBillingService:
             )
         )
 
-        # Generate Official VAM B2B / B2C Tax Invoice
         company = (await db.execute(select(Company).where(Company.id == payment.company_id))).scalar_one()
         gst_prof = (
             await db.execute(select(CompanyGstProfile).where(CompanyGstProfile.company_id == payment.company_id))
@@ -654,7 +648,6 @@ class PlatformBillingService:
 
         await cache_delete(f"billing:entitlement:{payment.company_id}")
 
-        # Generate Tax Invoice PDF & Email via Resend
         try:
             pdf_bytes = build_tax_invoice_pdf(invoice, payment, plan.name)
             payer_user = (

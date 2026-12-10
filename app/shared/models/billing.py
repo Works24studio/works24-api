@@ -307,12 +307,36 @@ DEFAULT_BILLING_PLANS: list[dict] = [
             "AI Match candidate ranking & ATS interview pipeline",
         ],
         "is_popular": False,
+        "is_active": True,
         "sort_order": 0,
+    },
+    {
+        "code": "FREE",
+        "name": "Free",
+        "tagline": "Free forever • 1 job",
+        "price_monthly_inr": Decimal("0.00"),
+        "price_annual_inr": Decimal("0.00"),
+        "trial_days": 0,
+        "job_post_credits": 1,
+        "resume_unlock_credits": 0,
+        "validity_days": 30,
+        "features_json": [
+            "1 job posting per month",
+            "3-day validity per job",
+            "Up to 25 incoming applications",
+            "Employer dashboard access",
+            "Company profile",
+            "Email notifications",
+            "No long-term commitment",
+        ],
+        "is_popular": False,
+        "is_active": True,
+        "sort_order": 1,
     },
     {
         "code": "STARTER",
         "name": "Starter",
-        "tagline": "5 job postings per month • 7-day validity per job",
+        "tagline": "₹99.80 effective cost per job",
         "price_monthly_inr": Decimal("499.00"),
         "price_annual_inr": Decimal("4488.00"),
         "trial_days": 0,
@@ -332,12 +356,13 @@ DEFAULT_BILLING_PLANS: list[dict] = [
             "Application management",
         ],
         "is_popular": False,
-        "sort_order": 1,
+        "is_active": True,
+        "sort_order": 2,
     },
     {
         "code": "GROWTH",
         "name": "Growth",
-        "tagline": "15 job postings per month • 15-day validity per job",
+        "tagline": "₹86.60 effective cost per job",
         "price_monthly_inr": Decimal("1299.00"),
         "price_annual_inr": Decimal("11688.00"),
         "trial_days": 0,
@@ -361,12 +386,13 @@ DEFAULT_BILLING_PLANS: list[dict] = [
             "Instant candidate alerts",
         ],
         "is_popular": True,
-        "sort_order": 2,
+        "is_active": True,
+        "sort_order": 3,
     },
     {
         "code": "PRO",
         "name": "Pro",
-        "tagline": "40 job postings per month • 30-day validity per job",
+        "tagline": "₹74.98 effective cost per job",
         "price_monthly_inr": Decimal("2999.00"),
         "price_annual_inr": Decimal("26988.00"),
         "trial_days": 0,
@@ -394,9 +420,12 @@ DEFAULT_BILLING_PLANS: list[dict] = [
             "Up to 3 HR logins & CSV export",
         ],
         "is_popular": False,
-        "sort_order": 3,
+        "is_active": True,
+        "sort_order": 4,
     },
 ]
+
+LEGACY_DEACTIVATED_PLAN_CODES: tuple[str, ...] = ("SCALE", "ENTERPRISE")
 
 
 async def seed_default_billing_plans(db: AsyncSession) -> None:
@@ -404,10 +433,46 @@ async def seed_default_billing_plans(db: AsyncSession) -> None:
         p.code: p for p in (await db.execute(select(BillingPlan))).scalars().all()
     }
     changed = False
+
     for item in DEFAULT_BILLING_PLANS:
         existing = existing_plans.get(item["code"])
-        if not existing:
+        if existing:
+            if (
+                existing.name != item["name"]
+                or existing.tagline != item.get("tagline")
+                or existing.price_monthly_inr != item["price_monthly_inr"]
+                or existing.price_annual_inr != item["price_annual_inr"]
+                or existing.trial_days != item["trial_days"]
+                or existing.job_post_credits != item["job_post_credits"]
+                or existing.resume_unlock_credits != item["resume_unlock_credits"]
+                or existing.validity_days != item["validity_days"]
+                or existing.features_json != item["features_json"]
+                or existing.is_popular != item["is_popular"]
+                or existing.is_active != item.get("is_active", True)
+                or existing.sort_order != item["sort_order"]
+            ):
+                existing.name = item["name"]
+                existing.tagline = item.get("tagline")
+                existing.price_monthly_inr = item["price_monthly_inr"]
+                existing.price_annual_inr = item["price_annual_inr"]
+                existing.trial_days = item["trial_days"]
+                existing.job_post_credits = item["job_post_credits"]
+                existing.resume_unlock_credits = item["resume_unlock_credits"]
+                existing.validity_days = item["validity_days"]
+                existing.features_json = item["features_json"]
+                existing.is_popular = item["is_popular"]
+                existing.is_active = item.get("is_active", True)
+                existing.sort_order = item["sort_order"]
+                changed = True
+        else:
             db.add(BillingPlan(**item))
             changed = True
+
+    for old_code in LEGACY_DEACTIVATED_PLAN_CODES:
+        old_plan = existing_plans.get(old_code)
+        if old_plan and old_plan.is_active:
+            old_plan.is_active = False
+            changed = True
+
     if changed:
         await db.commit()
