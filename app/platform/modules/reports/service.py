@@ -1,3 +1,4 @@
+from fastapi import HTTPException, status
 import csv
 import io
 from datetime import date, datetime, timedelta, timezone
@@ -17,7 +18,6 @@ from sqlalchemy.orm import selectinload
 
 from app.core.exceptions import (
     EmployerRegistrationRequiredError,
-    ForbiddenError,
     ResourceNotFoundError,
 )
 from app.platform.modules.candidate.repository import CandidateRepository
@@ -320,9 +320,10 @@ class PlatformReportService:
                 or bool(role_names.intersection({"EMPLOYER_ADMIN", "COMPANY_OWNER", "SUPER_ADMIN", "ADMIN"}))
             )
             if not is_authorized:
-                raise ForbiddenError(
-                    "Only authorised Employer Admins can view or export sensitive candidate and billing reports."
-                )
+                        raise HTTPException(
+                        status_code=status.HTTP_403_FORBIDDEN,
+                        detail="Only authorised Employer Admins can view or export sensitive candidate and billing reports.",
+    )
 
         return company, member
 
