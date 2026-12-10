@@ -47,7 +47,7 @@ async def preview_admin_report(
         generated_at=data["generated_at"],
         pii_masked=data["pii_masked"],
         headers=data["headers"],
-        rows=data["rows"][:100],
+        rows=data["rows"][:1000],
         total_rows=data["total_rows"],
         summary_metrics=data["summary_metrics"],
     )

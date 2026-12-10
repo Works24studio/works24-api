@@ -1,3 +1,4 @@
+from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -174,7 +175,6 @@ class AdminReportService:
 
         admin_roles = await AdminReportService._get_admin_roles(db, admin_user)
         is_super_admin = "SUPER_ADMIN" in admin_roles
-        # Super Admins get full unmasked data unless they explicitly enable Privacy Masking
         enforce_mask = bool(payload.mask_pii) if is_super_admin else True
 
         now_utc = datetime.now(timezone.utc)
@@ -313,14 +313,17 @@ class AdminReportService:
             comp_ids = [c.id for c in companies]
             jobs_by_comp: dict = {}
             apps_by_comp: dict = {}
+            hired_by_comp: dict = {}
             if comp_ids:
                 j_rows = (await db.execute(select(Job.company_id, func.count(Job.id)).where(Job.company_id.in_(comp_ids)).group_by(Job.company_id))).all()
                 jobs_by_comp = {cid: cnt for cid, cnt in j_rows}
                 a_rows = (await db.execute(select(JobApplication.company_id, func.count(JobApplication.id)).where(JobApplication.company_id.in_(comp_ids)).group_by(JobApplication.company_id))).all()
                 apps_by_comp = {cid: cnt for cid, cnt in a_rows}
+                h_rows = (await db.execute(select(JobApplication.company_id, func.count(JobApplication.id)).where(JobApplication.company_id.in_(comp_ids), JobApplication.status == "HIRED").group_by(JobApplication.company_id))).all()
+                hired_by_comp = {cid: cnt for cid, cnt in h_rows}
 
             if key == "EMP_VERIFICATION":
-                headers = ["Organisation", "Account Type", "Representative", "Work Email", "Mobile", "Email Verified", "Verification Status", "Rejection Reason", "Registered Date"]
+                headers = ["Organisation", "Account Type", "Representative", "Work Email", "Mobile", "Email Verified", "Authorized", "Verification Status", "Rejection Reason", "Registered Date"]
                 rows = [
                     [
                         c.name,
@@ -329,6 +332,7 @@ class AdminReportService:
                         fmt_email(c.work_email),
                         fmt_phone(c.mobile_number),
                         "VERIFIED" if c.work_email_verified else "UNVERIFIED",
+                        "YES" if c.is_authorized else "NO",
                         c.verification_status,
                         c.rejection_reason or "—",
                         _fmt_date(c.created_at),
@@ -336,7 +340,7 @@ class AdminReportService:
                     for c in companies
                 ]
             elif key in ("EMP_ACTIVITY", "EMP_PERFORMANCE"):
-                headers = ["Organisation", "Account Type", "City", "Work Email", "Jobs Posted", "Total Applications", "Team Size", "Verification"]
+                headers = ["Organisation", "Account Type", "City", "Work Email", "Jobs Posted", "Total Applications", "Hired", "Team Size", "Clients", "Verification"]
                 rows = [
                     [
                         c.name,
@@ -345,22 +349,42 @@ class AdminReportService:
                         fmt_email(c.work_email),
                         str(jobs_by_comp.get(c.id, 0)),
                         str(apps_by_comp.get(c.id, 0)),
+                        str(hired_by_comp.get(c.id, 0)),
                         str(len(c.members or [])),
+                        str(len(c.clients or [])),
                         c.verification_status,
                     ]
                     for c in companies
                 ]
+            elif key == "EMP_SUBSCRIPTION":
+                headers = ["Organisation", "Account Type", "Work Email", "Mobile", "Active Plan", "Jobs Posted", "Billing Status", "Joined Date"]
+                rows = [
+                    [
+                        c.name,
+                        "Consultancy" if c.account_type == "RECRUITMENT_AGENCY" else "Direct Employer",
+                        fmt_email(c.work_email),
+                        fmt_phone(c.mobile_number),
+                        "Free Forever",
+                        str(jobs_by_comp.get(c.id, 0)),
+                        "ACTIVE" if c.verification_status == "VERIFIED" else "PENDING",
+                        _fmt_date(c.created_at),
+                    ]
+                    for c in companies
+                ]
             else:
-                headers = ["Organisation", "Account Type", "Representative", "Work Email", "Mobile", "City", "Industries", "Verification", "Profile Status", "Registered Date"]
+                headers = ["Organisation", "Account Type", "Representative", "Designation", "Work Email", "Mobile", "Alt Phone", "City", "Industries", "Website", "Verification", "Profile Status", "Registered Date"]
                 rows = [
                     [
                         c.name,
                         "Consultancy" if c.account_type == "RECRUITMENT_AGENCY" else "Direct Employer",
                         c.representative_name or "—",
+                        c.representative_job_title or "—",
                         fmt_email(c.work_email),
                         fmt_phone(c.mobile_number),
+                        fmt_phone(c.alternate_contact_number),
                         c.city or "India",
                         ", ".join(c.industries or []) or "—",
+                        c.website or "—",
                         c.verification_status,
                         c.profile_status,
                         _fmt_date(c.created_at),
@@ -384,6 +408,7 @@ class AdminReportService:
                     selectinload(CandidateProfile.user),
                     selectinload(CandidateProfile.skills),
                     selectinload(CandidateProfile.educations),
+                    selectinload(CandidateProfile.experiences),
                 )
                 .order_by(CandidateProfile.created_at.desc())
                 .limit(1000)
@@ -400,6 +425,8 @@ class AdminReportService:
 
             prof_ids = [p.id for p in profiles]
             apps_by_prof: dict = {}
+            shortlisted_by_prof: dict = {}
+            hired_by_prof: dict = {}
             if prof_ids:
                 a_rows = (
                     await db.execute(
@@ -410,17 +437,42 @@ class AdminReportService:
                 ).all()
                 apps_by_prof = {pid: cnt for pid, cnt in a_rows}
 
+                s_rows = (
+                    await db.execute(
+                        select(JobApplication.candidate_profile_id, func.count(JobApplication.id))
+                        .where(
+                            JobApplication.candidate_profile_id.in_(prof_ids),
+                            JobApplication.status.in_(["SHORTLISTED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED"]),
+                        )
+                        .group_by(JobApplication.candidate_profile_id)
+                    )
+                ).all()
+                shortlisted_by_prof = {pid: cnt for pid, cnt in s_rows}
+
+                h_rows = (
+                    await db.execute(
+                        select(JobApplication.candidate_profile_id, func.count(JobApplication.id))
+                        .where(
+                            JobApplication.candidate_profile_id.in_(prof_ids),
+                            JobApplication.status == "HIRED",
+                        )
+                        .group_by(JobApplication.candidate_profile_id)
+                    )
+                ).all()
+                hired_by_prof = {pid: cnt for pid, cnt in h_rows}
+
             if key == "CAND_REGISTRATION":
                 headers = [
                     "Candidate Name",
                     "Email",
                     "Phone",
-                    "City",
+                    "Current City",
                     "Track",
+                    "Employment Status",
                     "Completeness %",
                     "Resume Uploaded",
                     "Applications",
-                    "Status",
+                    "Profile Status",
                     "Registered Date",
                 ]
                 rows = [
@@ -430,6 +482,7 @@ class AdminReportService:
                         fmt_phone(p.user.phone if p.user else None),
                         p.current_city or "—",
                         p.experience_mode,
+                        (p.current_employment_status or "—").replace("_", " "),
                         f"{p.completeness_score}%",
                         p.cv_filename or "Not Uploaded",
                         str(apps_by_prof.get(p.id, 0)),
@@ -448,8 +501,10 @@ class AdminReportService:
                     "Experience",
                     "Highest Qualification",
                     "Skills",
+                    "Preferred Roles",
                     "Work Mode",
                     "Notice Period",
+                    "LinkedIn",
                     "Status",
                 ]
                 rows = []
@@ -458,6 +513,7 @@ class AdminReportService:
                     exp_str = f"{exp_m // 12}y {exp_m % 12}m" if exp_m > 0 else "Fresher"
                     qual = p.educations[0].qualification if p.educations else "—"
                     skills = ", ".join(s.canonical_name for s in (p.skills or [])[:8]) or "—"
+                    pref_roles = ", ".join((p.preferred_job_roles or [])[:4]) or "—"
                     notice = "Immediate" if p.notice_period_days == 0 else (f"{p.notice_period_days} Days" if p.notice_period_days is not None else "—")
                     rows.append([
                         p.full_name,
@@ -468,14 +524,71 @@ class AdminReportService:
                         exp_str,
                         qual,
                         skills,
+                        pref_roles,
                         p.work_mode or "—",
                         notice,
+                        p.linkedin_url or "—",
                         p.profile_status,
                     ])
+            elif key == "CAND_COMPLETION":
+                headers = [
+                    "Candidate Name",
+                    "Email",
+                    "Phone",
+                    "Completeness %",
+                    "Photo Added",
+                    "Resume Added",
+                    "Skills Count",
+                    "Education Count",
+                    "Experience Count",
+                    "Profile Status",
+                    "Last Updated",
+                ]
+                rows = [
+                    [
+                        p.full_name,
+                        fmt_email(p.user.email if p.user else None),
+                        fmt_phone(p.user.phone if p.user else None),
+                        f"{p.completeness_score}%",
+                        "YES" if p.photo_url else "NO",
+                        "YES" if p.cv_filename else "NO",
+                        str(len(p.skills or [])),
+                        str(len(p.educations or [])),
+                        str(len(p.experiences or [])),
+                        p.profile_status,
+                        _fmt_dt(p.profile_updated_at),
+                    ]
+                    for p in profiles
+                ]
+            elif key == "CAND_ACTIVITY":
+                headers = [
+                    "Candidate Name",
+                    "Email",
+                    "City",
+                    "Total Applications",
+                    "Shortlisted+",
+                    "Hired",
+                    "Profile Updated",
+                    "Status",
+                ]
+                rows = [
+                    [
+                        p.full_name,
+                        fmt_email(p.user.email if p.user else None),
+                        p.current_city or "—",
+                        str(apps_by_prof.get(p.id, 0)),
+                        str(shortlisted_by_prof.get(p.id, 0)),
+                        str(hired_by_prof.get(p.id, 0)),
+                        _fmt_dt(p.profile_updated_at),
+                        p.profile_status,
+                    ]
+                    for p in profiles
+                ]
             elif key == "CAND_RESUME_QUALITY":
                 headers = [
                     "Candidate Name",
                     "Email",
+                    "Phone",
                     "City",
                     "Resume Filename",
                     "CV Quality Score",
@@ -488,6 +601,7 @@ class AdminReportService:
                     [
                         p.full_name,
                         fmt_email(p.user.email if p.user else None),
+                        fmt_phone(p.user.phone if p.user else None),
                         p.current_city or "—",
                         p.cv_filename or "Not Uploaded",
                         f"{p.cv_quality_score}/10" if p.cv_quality_score is not None else "—",
@@ -498,33 +612,45 @@ class AdminReportService:
                     ]
                     for p in profiles
                 ]
-            else:
+            else:  # CAND_HIRING
+                hired_apps = (
+                    await db.execute(
+                        select(JobApplication)
+                        .options(
+                            selectinload(JobApplication.job).selectinload(Job.company),
+                            selectinload(JobApplication.candidate_profile).selectinload(CandidateProfile.user),
+                        )
+                        .where(JobApplication.status.in_(["OFFERED", "HIRED"]))
+                        .order_by(JobApplication.updated_at.desc())
+                        .limit(1000)
+                    )
+                ).scalars().all()
                 headers = [
                     "Candidate Name",
                     "Email",
                     "Phone",
-                    "City",
-                    "Track",
-                    "Completeness %",
-                    "CV Quality",
-                    "CV Match %",
-                    "Applications",
-                    "Status",
+                    "Job Title",
+                    "Organisation",
+                    "Hiring Status",
+                    "Expected CTC (LPA)",
+                    "Notice Period",
+                    "Applied Date",
+                    "Updated Date",
                 ]
                 rows = [
                     [
-                        p.full_name,
-                        fmt_email(p.user.email if p.user else None),
-                        fmt_phone(p.user.phone if p.user else None),
-                        p.current_city or "—",
-                        p.experience_mode,
-                        f"{p.completeness_score}%",
-                        f"{p.cv_quality_score}/10" if p.cv_quality_score is not None else "—",
-                        f"{p.cv_match_score}%" if p.cv_match_score is not None else "—",
-                        str(apps_by_prof.get(p.id, 0)),
-                        p.profile_status,
+                        a.candidate_profile.full_name if a.candidate_profile else "Candidate",
+                        fmt_email(a.candidate_profile.user.email if (a.candidate_profile and a.candidate_profile.user) else None),
+                        fmt_phone(a.candidate_profile.user.phone if (a.candidate_profile and a.candidate_profile.user) else None),
+                        a.job.job_title if a.job else "—",
+                        a.job.company.name if (a.job and a.job.company) else "—",
+                        a.status,
+                        str(a.expected_ctc_lpa) if a.expected_ctc_lpa is not None else "—",
+                        "Immediate" if a.notice_period_days == 0 else (f"{a.notice_period_days} Days" if a.notice_period_days is not None else "—"),
+                        _fmt_date(a.applied_at),
+                        _fmt_date(a.updated_at),
                     ]
-                    for p in profiles
+                    for a in hired_apps
                 ]
 
             summary_metrics = [
@@ -550,27 +676,88 @@ class AdminReportService:
                 stmt = stmt.where(Job.created_at <= date_to)
             jobs = (await db.execute(stmt)).scalars().all()
 
-            headers = ["Job Title", "Organisation", "Department", "Employment", "Location", "Salary (LPA)", "Openings", "Status", "Views", "Applications", "Conversion %", "Created Date"]
-            rows = []
-            for j in jobs:
-                v = j.views_count or 0
-                a = j.applications_count or 0
-                conv = f"{round((a / v) * 100, 1)}%" if v > 0 else "0.0%"
-                sal = f"₹{j.salary_min_lpa}–{j.salary_max_lpa}" if (j.salary_min_lpa is not None and j.salary_max_lpa is not None) else "—"
-                rows.append([
-                    j.job_title,
-                    j.company.name if j.company else "—",
-                    j.department or "—",
-                    j.employment_type or "FULL_TIME",
-                    j.job_location or j.workplace_type or "India",
-                    sal,
-                    str(j.number_of_openings or 1),
-                    j.status,
-                    str(v),
-                    str(a),
-                    conv,
-                    _fmt_date(j.created_at),
-                ])
+            if key == "JOB_APPROVAL":
+                headers = ["Job Title", "Organisation", "Department", "Location", "Salary (LPA)", "Approval Status", "Moderation Notes", "Reviewed At", "Created Date"]
+                rows = [
+                    [
+                        j.job_title,
+                        j.company.name if j.company else "—",
+                        j.department or "—",
+                        j.job_location or j.workplace_type or "India",
+                        f"₹{j.salary_min_lpa}–{j.salary_max_lpa}" if (j.salary_min_lpa is not None and j.salary_max_lpa is not None) else "—",
+                        j.status,
+                        j.moderation_notes or "—",
+                        _fmt_dt(j.reviewed_at),
+                        _fmt_date(j.created_at),
+                    ]
+                    for j in jobs
+                ]
+            elif key == "JOB_CATEGORY":
+                grouped: dict[str, dict] = defaultdict(lambda: {"total": 0, "live": 0, "views": 0, "apps": 0})
+                for j in jobs:
+                    dept = j.department or "General / Uncategorized"
+                    grouped[dept]["total"] += 1
+                    if j.status == "PUBLISHED":
+                        grouped[dept]["live"] += 1
+                    grouped[dept]["views"] += j.views_count or 0
+                    grouped[dept]["apps"] += j.applications_count or 0
+                headers = ["Department / Category", "Total Jobs", "Published Jobs", "Total Views", "Total Applications", "Conversion %"]
+                rows = [
+                    [
+                        dept,
+                        str(st["total"]),
+                        str(st["live"]),
+                        str(st["views"]),
+                        str(st["apps"]),
+                        f"{round((st['apps'] / st['views']) * 100, 1)}%" if st["views"] > 0 else "0.0%",
+                    ]
+                    for dept, st in sorted(grouped.items(), key=lambda x: x[1]["total"], reverse=True)
+                ]
+            elif key == "JOB_LOCATION":
+                grouped_loc: dict[str, dict] = defaultdict(lambda: {"total": 0, "live": 0, "openings": 0, "views": 0, "apps": 0})
+                for j in jobs:
+                    loc = j.job_location or j.workplace_type or "Remote / Pan-India"
+                    grouped_loc[loc]["total"] += 1
+                    if j.status == "PUBLISHED":
+                        grouped_loc[loc]["live"] += 1
+                    grouped_loc[loc]["openings"] += j.number_of_openings or 1
+                    grouped_loc[loc]["views"] += j.views_count or 0
+                    grouped_loc[loc]["apps"] += j.applications_count or 0
+                headers = ["City / Location", "Total Jobs", "Published Jobs", "Total Openings", "Total Views", "Total Applications"]
+                rows = [
+                    [
+                        loc,
+                        str(st["total"]),
+                        str(st["live"]),
+                        str(st["openings"]),
+                        str(st["views"]),
+                        str(st["apps"]),
+                    ]
+                    for loc, st in sorted(grouped_loc.items(), key=lambda x: x[1]["total"], reverse=True)
+                ]
+            else:
+                headers = ["Job Title", "Organisation", "Department", "Employment", "Location", "Salary (LPA)", "Openings", "Status", "Views", "Applications", "Conversion %", "Created Date"]
+                rows = []
+                for j in jobs:
+                    v = j.views_count or 0
+                    a = j.applications_count or 0
+                    conv = f"{round((a / v) * 100, 1)}%" if v > 0 else "0.0%"
+                    sal = f"₹{j.salary_min_lpa}–{j.salary_max_lpa}" if (j.salary_min_lpa is not None and j.salary_max_lpa is not None) else "—"
+                    rows.append([
+                        j.job_title,
+                        j.company.name if j.company else "—",
+                        j.department or "—",
+                        j.employment_type or "FULL_TIME",
+                        j.job_location or j.workplace_type or "India",
+                        sal,
+                        str(j.number_of_openings or 1),
+                        j.status,
+                        str(v),
+                        str(a),
+                        conv,
+                        _fmt_date(j.created_at),
+                    ])
+
             summary_metrics = [
                 {"label": "Total Jobs", "value": len(jobs)},
                 {"label": "Published", "value": sum(1 for j in jobs if j.status == "PUBLISHED")},
@@ -588,7 +775,10 @@ class AdminReportService:
                 .limit(1000)
             )
             if key == "JOB_INTERVIEW":
-                stmt = stmt.where(JobApplication.status == "INTERVIEW_SCHEDULED")
+                stmt = stmt.where(
+                    (JobApplication.status == "INTERVIEW_SCHEDULED")
+                    | (JobApplication.interview_scheduled_at.is_not(None))
+                )
             elif key == "JOB_HIRING":
                 stmt = stmt.where(JobApplication.status.in_(["OFFERED", "HIRED"]))
             elif payload.status and payload.status != "ALL":
@@ -599,22 +789,41 @@ class AdminReportService:
                 stmt = stmt.where(JobApplication.applied_at <= date_to)
             apps = (await db.execute(stmt)).scalars().all()
 
-            headers = ["Candidate", "Email", "Phone", "Job Title", "Organisation", "Stage", "AI Match Score", "Expected CTC (LPA)", "Notice Period", "Applied Date"]
-            rows = [
-                [
-                    a.candidate_profile.full_name if a.candidate_profile else "Candidate",
-                    fmt_email(a.candidate_profile.user.email if (a.candidate_profile and a.candidate_profile.user) else None),
-                    fmt_phone(a.candidate_profile.user.phone if (a.candidate_profile and a.candidate_profile.user) else None),
-                    a.job.job_title if a.job else "—",
-                    a.job.company.name if (a.job and a.job.company) else "—",
-                    a.status.replace("_", " "),
-                    f"{a.ai_match_score}%",
-                    str(a.expected_ctc_lpa) if a.expected_ctc_lpa is not None else "—",
-                    "Immediate" if a.notice_period_days == 0 else (f"{a.notice_period_days} Days" if a.notice_period_days is not None else "—"),
-                    _fmt_date(a.applied_at),
+            if key == "JOB_INTERVIEW":
+                headers = ["Candidate", "Email", "Phone", "Job Title", "Organisation", "Interview Status", "Scheduled For", "Mode", "Interviewer", "Meeting Link / Venue"]
+                rows = []
+                for a in apps:
+                    d = a.interview_details_json or {}
+                    i_status = "COMPLETED" if a.status in ("OFFERED", "HIRED") else ("CANCELLED" if a.status in ("REJECTED", "WITHDRAWN") else "SCHEDULED")
+                    rows.append([
+                        a.candidate_profile.full_name if a.candidate_profile else "Candidate",
+                        fmt_email(a.candidate_profile.user.email if (a.candidate_profile and a.candidate_profile.user) else None),
+                        fmt_phone(a.candidate_profile.user.phone if (a.candidate_profile and a.candidate_profile.user) else None),
+                        a.job.job_title if a.job else "—",
+                        a.job.company.name if (a.job and a.job.company) else "—",
+                        i_status,
+                        str(d.get("scheduled_for") or _fmt_dt(a.interview_scheduled_at)),
+                        str(d.get("mode") or "—"),
+                        str(d.get("interviewer_name") or "—"),
+                        str(d.get("meeting_link_or_address") or "—"),
+                    ])
+            else:
+                headers = ["Candidate", "Email", "Phone", "Job Title", "Organisation", "Stage", "AI Match Score", "Expected CTC (LPA)", "Notice Period", "Applied Date"]
+                rows = [
+                    [
+                        a.candidate_profile.full_name if a.candidate_profile else "Candidate",
+                        fmt_email(a.candidate_profile.user.email if (a.candidate_profile and a.candidate_profile.user) else None),
+                        fmt_phone(a.candidate_profile.user.phone if (a.candidate_profile and a.candidate_profile.user) else None),
+                        a.job.job_title if a.job else "—",
+                        a.job.company.name if (a.job and a.job.company) else "—",
+                        a.status.replace("_", " "),
+                        f"{a.ai_match_score}%",
+                        str(a.expected_ctc_lpa) if a.expected_ctc_lpa is not None else "—",
+                        "Immediate" if a.notice_period_days == 0 else (f"{a.notice_period_days} Days" if a.notice_period_days is not None else "—"),
+                        _fmt_date(a.applied_at),
+                    ]
+                    for a in apps
                 ]
-                for a in apps
-            ]
             summary_metrics = [
                 {"label": "Total Records", "value": len(apps)},
                 {"label": "Hired", "value": sum(1 for a in apps if a.status == "HIRED")},
@@ -647,6 +856,65 @@ class AdminReportService:
         # ------------------------------------------------------------------
         # 6. AI & RESUME DATABASE REPORTS
         # ------------------------------------------------------------------
+        elif key in ("AI_RESUME_DB", "AI_RESUME_PROCESSING", "AI_USAGE"):
+            profiles = (
+                await db.execute(
+                    select(CandidateProfile)
+                    .options(selectinload(CandidateProfile.user))
+                    .order_by(CandidateProfile.cv_uploaded_at.desc().nullslast())
+                    .limit(1000)
+                )
+            ).scalars().all()
+            headers = ["Candidate Name", "Email", "Phone", "City", "Resume Filename", "Parsing Status", "CV Quality", "CV Match %", "Completeness %", "Uploaded Date"]
+            rows = [
+                [
+                    p.full_name,
+                    fmt_email(p.user.email if p.user else None),
+                    fmt_phone(p.user.phone if p.user else None),
+                    p.current_city or "—",
+                    p.cv_filename or "No Resume Uploaded",
+                    "PARSED" if p.cv_quality_score is not None else ("UPLOADED" if p.cv_filename else "MISSING"),
+                    f"{p.cv_quality_score}/10" if p.cv_quality_score is not None else "—",
+                    f"{p.cv_match_score}%" if p.cv_match_score is not None else "—",
+                    f"{p.completeness_score}%",
+                    _fmt_dt(p.cv_uploaded_at),
+                ]
+                for p in profiles
+            ]
+            summary_metrics = [
+                {"label": "Total Profiles", "value": len(profiles)},
+                {"label": "Resumes Uploaded", "value": sum(1 for p in profiles if p.cv_filename)},
+                {"label": "Parsed & Scored", "value": sum(1 for p in profiles if p.cv_quality_score is not None)},
+            ]
+
+        elif key == "AI_RESUME_DOWNLOAD":
+            viewed_apps = (
+                await db.execute(
+                    select(JobApplication)
+                    .options(
+                        selectinload(JobApplication.job).selectinload(Job.company),
+                        selectinload(JobApplication.candidate_profile).selectinload(CandidateProfile.user),
+                    )
+                    .where(JobApplication.viewed_at.is_not(None))
+                    .order_by(JobApplication.viewed_at.desc())
+                    .limit(1000)
+                )
+            ).scalars().all()
+            headers = ["Candidate Name", "Email", "Role Applied", "Organisation", "Resume File", "Accessed / Viewed At", "Current Stage"]
+            rows = [
+                [
+                    a.candidate_profile.full_name if a.candidate_profile else "Candidate",
+                    fmt_email(a.candidate_profile.user.email if (a.candidate_profile and a.candidate_profile.user) else None),
+                    a.job.job_title if a.job else "—",
+                    a.job.company.name if (a.job and a.job.company) else "—",
+                    a.cv_filename_snapshot or "—",
+                    _fmt_dt(a.viewed_at),
+                    a.status.replace("_", " "),
+                ]
+                for a in viewed_apps
+            ]
+            summary_metrics = [{"label": "Total Resume Views / Downloads", "value": len(viewed_apps)}]
+
         elif key.startswith("AI_"):
             apps = (
                 await db.execute(
@@ -659,7 +927,7 @@ class AdminReportService:
                     .limit(1000)
                 )
             ).scalars().all()
-            headers = ["Candidate", "Email", "Role", "Organisation", "AI Match Score", "Matched Skills", "Missing Skills", "Resume File", "Stage"]
+            headers = ["Candidate", "Email", "Role", "Organisation", "AI Match Score", "Matched Skills", "Missing Skills", "AI Match Summary", "Stage"]
             rows = []
             for a in apps:
                 sg = a.skill_gap_snapshot or {}
@@ -673,7 +941,7 @@ class AdminReportService:
                     f"{a.ai_match_score}%",
                     matched,
                     missing,
-                    a.cv_filename_snapshot or "—",
+                    a.ai_match_summary or "—",
                     a.status.replace("_", " "),
                 ])
             avg_score = round(sum(a.ai_match_score for a in apps) / len(apps), 1) if apps else 0
@@ -700,7 +968,7 @@ class AdminReportService:
                 stmt = stmt.where(SupportTicket.created_at <= date_to)
             tickets = (await db.execute(stmt)).scalars().all()
 
-            headers = ["Ticket ID", "Subject", "Category", "Priority", "Status", "Requester Email", "Assigned To", "CSAT", "Created On"]
+            headers = ["Ticket ID", "Subject", "Category", "Priority", "Status", "Requester Email", "Assigned To", "First Response", "Resolved At", "CSAT", "Created On"]
             rows = [
                 [
                     t.ticket_code,
@@ -710,6 +978,8 @@ class AdminReportService:
                     t.status.replace("_", " "),
                     fmt_email(t.requester.email if t.requester else None),
                     t.assignee.email if t.assignee else "Unassigned",
+                    _fmt_dt(t.first_response_at),
+                    _fmt_dt(t.resolved_at),
                     f"{t.csat_rating}/5" if t.csat_rating else "—",
                     _fmt_dt(t.created_at),
                 ]
@@ -719,6 +989,50 @@ class AdminReportService:
                 {"label": "Total Tickets", "value": len(tickets)},
                 {"label": "Resolved / Closed", "value": sum(1 for t in tickets if t.status in ("RESOLVED", "CLOSED"))},
             ]
+
+        elif key == "SEC_USER_ACCESS":
+            users = (await db.execute(select(User).order_by(User.created_at.desc()).limit(1000))).scalars().all()
+            u_ids = [u.id for u in users]
+            roles_map: dict = {}
+            if u_ids:
+                r_rows = (
+                    await db.execute(
+                        select(UserRoleAssignment.user_id, Role.name)
+                        .join(Role, Role.id == UserRoleAssignment.role_id)
+                        .where(UserRoleAssignment.user_id.in_(u_ids))
+                    )
+                ).all()
+                for uid, rname in r_rows:
+                    roles_map.setdefault(uid, set()).add(rname)
+
+            headers = ["Email", "Phone", "Assigned Roles", "Account Status", "Email Verified", "Registered Date"]
+            rows = [
+                [
+                    fmt_email(u.email),
+                    fmt_phone(u.phone),
+                    ", ".join(sorted(roles_map.get(u.id, {"USER"}))),
+                    u.account_status,
+                    "VERIFIED" if u.is_verified else "PENDING",
+                    _fmt_dt(u.created_at),
+                ]
+                for u in users
+            ]
+            summary_metrics = [{"label": "Total Accounts", "value": len(users)}]
+
+        elif key == "SEC_FRAUD_ABUSE":
+            sus_users = (await db.execute(select(User).where(User.account_status == "SUSPENDED").limit(300))).scalars().all()
+            rej_comps = (await db.execute(select(Company).where(Company.verification_status == "REJECTED").limit(300))).scalars().all()
+            rej_jobs = (await db.execute(select(Job).where(Job.status.in_(["REJECTED", "SUSPENDED"])).limit(300))).scalars().all()
+
+            headers = ["Entity Type", "Name / Email", "Status", "Reason / Notes", "Date"]
+            rows = []
+            for u in sus_users:
+                rows.append(["User Account", fmt_email(u.email), u.account_status, "Suspended by Administration", _fmt_dt(u.updated_at)])
+            for c in rej_comps:
+                rows.append(["Organisation", c.name, c.verification_status, c.rejection_reason or "Verification Rejected", _fmt_dt(c.updated_at)])
+            for j in rej_jobs:
+                rows.append(["Job Listing", j.job_title, j.status, j.moderation_notes or "Moderation Action", _fmt_dt(j.updated_at)])
+            summary_metrics = [{"label": "Flagged / Restricted Entities", "value": len(rows)}]
 
         else:
             stmt = select(AuditLog).order_by(AuditLog.created_at.desc()).limit(1000)
