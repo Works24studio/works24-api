@@ -1,0 +1,401 @@
+import uuid
+from datetime import datetime
+from decimal import Decimal
+from sqlalchemy import (
+    Boolean,
+    DateTime,
+    ForeignKey,
+    Index,
+    Integer,
+    Numeric,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+    select,
+)
+from sqlalchemy.dialects.postgresql import JSONB, UUID
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import Mapped, mapped_column, relationship
+
+from app.core.database import Base
+
+
+class BillingPlan(Base):
+    __tablename__ = "billing_plans"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(100), nullable=False)
+    tagline: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    price_monthly_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    price_annual_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    trial_days: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    job_post_credits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    resume_unlock_credits: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    validity_days: Mapped[int] = mapped_column(Integer, nullable=False, default=30)
+    features_json: Mapped[list[str]] = mapped_column(JSONB, nullable=False, default=list)
+    is_popular: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class CompanyGstProfile(Base):
+    __tablename__ = "company_gst_profiles"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
+    )
+    has_gst: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    gstin: Mapped[str | None] = mapped_column(String(15), nullable=True, index=True)
+    legal_business_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    address_line_1: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    address_line_2: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    city: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    state: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    state_code: Mapped[str | None] = mapped_column(String(4), nullable=True)
+    pincode: Mapped[str | None] = mapped_column(String(12), nullable=True)
+
+    # NOT_APPLICABLE | PENDING_ADMIN_REVIEW | VERIFIED | REJECTED
+    gst_verification_status: Mapped[str] = mapped_column(
+        String(32), nullable=False, default="NOT_APPLICABLE", index=True
+    )
+    rejection_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    verified_by_admin_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    verified_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class PromoCoupon(Base):
+    __tablename__ = "promo_coupons"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    code: Mapped[str] = mapped_column(String(40), unique=True, nullable=False, index=True)
+    description: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    discount_type: Mapped[str] = mapped_column(String(16), nullable=False, default="PERCENT")  # PERCENT | FLAT_INR
+    discount_value: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    max_discount_inr: Mapped[Decimal | None] = mapped_column(Numeric(10, 2), nullable=True)
+    min_order_inr: Mapped[Decimal] = mapped_column(Numeric(10, 2), nullable=False, default=Decimal("0.00"))
+    usage_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    used_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    valid_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    # Checkout prompt & lifecycle governance
+    show_at_checkout: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, index=True)
+    is_suspended: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    suspended_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    suspended_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    is_deleted: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, index=True)
+    deleted_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class PromoCouponRedemption(Base):
+    __tablename__ = "promo_coupon_redemptions"
+    __table_args__ = (
+        UniqueConstraint("coupon_id", "user_id", name="uq_coupon_redemption_user"),
+        UniqueConstraint("coupon_id", "company_id", name="uq_coupon_redemption_company"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    coupon_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("promo_coupons.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_payments.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    redeemed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+class CompanySubscription(Base):
+    __tablename__ = "company_subscriptions"
+    __table_args__ = (
+        Index("ix_comp_subs_company_status", "company_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    initiated_by_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_plans.id", ondelete="RESTRICT"), nullable=False
+    )
+    billing_cycle: Mapped[str] = mapped_column(String(16), nullable=False, default="MONTHLY")  # TRIAL | MONTHLY | ANNUAL
+    # TRIAL_ACTIVE | TRIAL_EXPIRED | ACTIVE | EXPIRED | CANCELLED
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ACTIVE", index=True)
+
+    is_trial: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    trial_started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    trial_ends_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+
+    current_period_start: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    current_period_end: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, index=True)
+
+    last_reminder_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    reminder_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    plan: Mapped["BillingPlan"] = relationship()
+
+
+class BillingPayment(Base):
+    __tablename__ = "billing_payments"
+    __table_args__ = (
+        Index("ix_billing_payments_company_status", "company_id", "status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    payment_code: Mapped[str] = mapped_column(String(32), unique=True, nullable=False, index=True)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    subscription_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("company_subscriptions.id", ondelete="SET NULL"), nullable=True
+    )
+    plan_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_plans.id", ondelete="RESTRICT"), nullable=False
+    )
+    coupon_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("promo_coupons.id", ondelete="SET NULL"), nullable=True
+    )
+
+    billing_cycle: Mapped[str] = mapped_column(String(16), nullable=False, default="MONTHLY")
+    is_trial_payment: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+
+    cashfree_order_id: Mapped[str] = mapped_column(String(64), unique=True, nullable=False, index=True)
+    cashfree_payment_id: Mapped[str | None] = mapped_column(String(64), nullable=True, index=True)
+    payment_session_id: Mapped[str | None] = mapped_column(String(255), nullable=True)
+
+    base_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    discount_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    taxable_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    gst_rate: Mapped[Decimal] = mapped_column(Numeric(5, 2), nullable=False, default=Decimal("18.00"))
+    cgst_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    sgst_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    igst_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False, default=Decimal("0.00"))
+    total_amount_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    currency: Mapped[str] = mapped_column(String(8), nullable=False, default="INR")
+
+    # CREATED | PAID | FAILED | REFUND_INITIATED | REFUNDED
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="CREATED", index=True)
+    failure_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    refund_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    refund_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    gateway_payload_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict)
+
+    paid_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False, index=True)
+
+    plan: Mapped["BillingPlan"] = relationship()
+    invoice: Mapped["BillingInvoice | None"] = relationship(back_populates="payment", uselist=False)
+
+
+class BillingInvoice(Base):
+    __tablename__ = "billing_invoices"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    invoice_number: Mapped[str] = mapped_column(String(36), unique=True, nullable=False, index=True)
+    payment_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("billing_payments.id", ondelete="CASCADE"), unique=True, nullable=False
+    )
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+
+    invoice_type: Mapped[str] = mapped_column(String(24), nullable=False)  # B2B_TAX_INVOICE | B2C_TAX_INVOICE
+    itc_eligible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    status: Mapped[str] = mapped_column(String(24), nullable=False, default="ISSUED")  # ISSUED | VOIDED_REFUNDED
+
+    seller_legal_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    seller_gstin: Mapped[str] = mapped_column(String(15), nullable=False)
+    seller_address: Mapped[str] = mapped_column(Text, nullable=False)
+    sac_code: Mapped[str] = mapped_column(String(16), nullable=False, default="998513")
+
+    buyer_legal_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    buyer_gstin: Mapped[str | None] = mapped_column(String(15), nullable=True)
+    buyer_address: Mapped[str] = mapped_column(Text, nullable=False)
+    place_of_supply_state: Mapped[str] = mapped_column(String(120), nullable=False)
+    place_of_supply_code: Mapped[str] = mapped_column(String(4), nullable=False)
+
+    taxable_value_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    cgst_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    sgst_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    igst_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    total_inr: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+
+    issued_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+    payment: Mapped["BillingPayment"] = relationship(back_populates="invoice")
+
+
+class CompanyCreditWallet(Base):
+    __tablename__ = "company_credit_wallets"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), unique=True, nullable=False, index=True
+    )
+    job_credits_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    resume_credits_balance: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+
+class CompanyCreditLedger(Base):
+    __tablename__ = "company_credit_ledgers"
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    company_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("companies.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    actor_user_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("users.id", ondelete="SET NULL"), nullable=True
+    )
+    credit_type: Mapped[str] = mapped_column(String(24), nullable=False)  # JOB_CREDIT | RESUME_CREDIT
+    delta: Mapped[int] = mapped_column(Integer, nullable=False)
+    balance_after: Mapped[int] = mapped_column(Integer, nullable=False)
+    reason: Mapped[str] = mapped_column(String(255), nullable=False)
+    reference_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)
+
+
+DEFAULT_BILLING_PLANS: list[dict] = [
+    {
+        "code": "TRIAL_1",
+        "name": "7-Day Full Platform Trial",
+        "tagline": "Experience complete hiring & AI matching tools for 7 days at ₹1",
+        "price_monthly_inr": Decimal("1.00"),
+        "price_annual_inr": Decimal("1.00"),
+        "trial_days": 7,
+        "job_post_credits": 3,
+        "resume_unlock_credits": 25,
+        "validity_days": 7,
+        "features_json": [
+            "Full access to Works24 Employer & Agency workspace for 7 days",
+            "Post up to 3 active job openings",
+            "Unlock up to 25 verified candidate profiles & resumes",
+            "AI Match candidate ranking & ATS interview pipeline",
+        ],
+        "is_popular": False,
+        "sort_order": 0,
+    },
+    {
+        "code": "STARTER",
+        "name": "Starter Hiring",
+        "tagline": "Ideal for growing teams hiring for immediate roles",
+        "price_monthly_inr": Decimal("1499.00"),
+        "price_annual_inr": Decimal("14990.00"),
+        "trial_days": 0,
+        "job_post_credits": 5,
+        "resume_unlock_credits": 50,
+        "validity_days": 30,
+        "features_json": [
+            "5 active job postings per cycle",
+            "50 candidate profile & resume unlocks",
+            "AI Match Score candidate sorting",
+            "Standard email & helpdesk support",
+        ],
+        "is_popular": False,
+        "sort_order": 1,
+    },
+    {
+        "code": "GROWTH",
+        "name": "Growth Pro",
+        "tagline": "Most popular for active recruitment teams & consultancies",
+        "price_monthly_inr": Decimal("3999.00"),
+        "price_annual_inr": Decimal("39990.00"),
+        "trial_days": 0,
+        "job_post_credits": 20,
+        "resume_unlock_credits": 250,
+        "validity_days": 30,
+        "features_json": [
+            "20 active job postings + priority listing boost",
+            "250 candidate profile & resume unlocks",
+            "Multi-recruiter team seats & agency client masking",
+            "Exportable Excel & PDF recruitment analytics",
+        ],
+        "is_popular": True,
+        "sort_order": 2,
+    },
+    {
+        "code": "SCALE",
+        "name": "Scale Unlimited",
+        "tagline": "High-volume hiring with dedicated account governance",
+        "price_monthly_inr": Decimal("8999.00"),
+        "price_annual_inr": Decimal("89990.00"),
+        "trial_days": 0,
+        "job_post_credits": 60,
+        "resume_unlock_credits": 800,
+        "validity_days": 30,
+        "features_json": [
+            "60 active job postings across multiple cities",
+            "800 candidate profile & resume unlocks",
+            "Full B2B GST Input Tax Credit (Section 16 CGST) invoicing",
+            "Priority SLA support & dedicated specialist",
+        ],
+        "is_popular": False,
+        "sort_order": 3,
+    },
+    {
+        "code": "ENTERPRISE",
+        "name": "Enterprise Suite",
+        "tagline": "Custom talent pipelines for large enterprises & agencies",
+        "price_monthly_inr": Decimal("19999.00"),
+        "price_annual_inr": Decimal("199990.00"),
+        "trial_days": 0,
+        "job_post_credits": 200,
+        "resume_unlock_credits": 3000,
+        "validity_days": 30,
+        "features_json": [
+            "200 active job postings & unlimited team seats",
+            "3,000 candidate profile & resume unlocks",
+            "Custom recruitment analytics & scheduled reports",
+            "24/7 priority escalation support",
+        ],
+        "is_popular": False,
+        "sort_order": 4,
+    },
+]
+
+
+async def seed_default_billing_plans(db: AsyncSession) -> None:
+    existing_codes = set(
+        (await db.execute(select(BillingPlan.code))).scalars().all()
+    )
+    added = False
+    for p in DEFAULT_BILLING_PLANS:
+        if p["code"] not in existing_codes:
+            db.add(BillingPlan(**p))
+            added = True
+    if added:
+        await db.commit()

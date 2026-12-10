@@ -10,6 +10,7 @@ from app.admin.modules.crm_governance.router import router as admin_crm_governan
 from app.admin.modules.overview.router import router as admin_overview_router
 from app.admin.modules.reports.router import router as admin_reports_router
 from app.admin.modules.platform_ops.router import router as admin_platform_ops_router
+from app.admin.modules.billing.router import router as admin_billing_router
 
 admin_router = APIRouter(prefix="/admin")
 admin_router.include_router(admin_auth_router)
@@ -23,3 +24,4 @@ admin_router.include_router(admin_support_crm_router)
 admin_router.include_router(admin_crm_governance_router)
 admin_router.include_router(admin_reports_router)
 admin_router.include_router(admin_platform_ops_router)
+admin_router.include_router(admin_billing_router)

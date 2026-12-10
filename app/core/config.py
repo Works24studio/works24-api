@@ -42,6 +42,26 @@ class Settings(BaseSettings):
 
     OPENAI_API_KEY: str | None = None
 
+    # Cashfree Payment Gateway Configuration (Loaded strictly from .env / Render env)
+    CASHFREE_ENV: str = "PRODUCTION"  # SANDBOX | PRODUCTION
+    CASHFREE_CLIENT_ID: str
+    CASHFREE_CLIENT_SECRET: str
+    CASHFREE_API_VERSION: str = "2023-08-01"
+    CASHFREE_WEBHOOK_SECRET: str | None = None  # Defaults to CASHFREE_CLIENT_SECRET
+
+    # Optional External GSTIN Verification API
+    GSTIN_LOOKUP_API_URL: str | None = None
+    GSTIN_LOOKUP_API_KEY: str | None = None
+
+    # Legal Entity & GST Details (Works24 is owned and operated by VAM)
+    WORKS24_LEGAL_NAME: str = "VAM Capital Advisors Private Limited"
+    WORKS24_BRAND_NAME: str = "Works24"
+    WORKS24_GSTIN: str = "09AAKCV9458L1ZA"
+    WORKS24_REGISTERED_STATE: str = "Uttar Pradesh"
+    WORKS24_REGISTERED_STATE_CODE: str = "09"
+    WORKS24_REGISTERED_ADDRESS: str = "Manaar Tower, B28, Sector 132, Noida, Uttar Pradesh – 201301, India"
+    WORKS24_SAC_CODE: str = "998365"  # Placement & Recruitment Services
+
     @field_validator(
         "CANDIDATE_PORTAL_URL",
         "EMPLOYER_PORTAL_URL",
@@ -54,6 +74,22 @@ class Settings(BaseSettings):
             return v.strip().strip('"').strip("'").rstrip("/")
         return v
 
+    @field_validator(
+        "CASHFREE_ENV",
+        "CASHFREE_CLIENT_ID",
+        "CASHFREE_CLIENT_SECRET",
+        "CASHFREE_API_VERSION",
+        "WORKS24_GSTIN",
+        "WORKS24_REGISTERED_STATE_CODE",
+        "WORKS24_SAC_CODE",
+        mode="before",
+    )
+    @classmethod
+    def strip_quotes_and_spaces(cls, v: str) -> str:
+        if isinstance(v, str):
+            return v.strip().strip('"').strip("'")
+        return v
+
     @property
     def cors_origins_list(self) -> list[str]:
         raw = [
@@ -62,7 +98,6 @@ class Settings(BaseSettings):
             self.ADMIN_PORTAL_URL,
             *(o.strip().rstrip("/") for o in self.EXTRA_CORS_ORIGINS.split(",") if o.strip()),
         ]
-        # Deduplicate while preserving order
         seen: set[str] = set()
         origins: list[str] = []
         for origin in raw:

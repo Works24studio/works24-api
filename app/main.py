@@ -12,7 +12,7 @@ from app.core.middleware import SecurityHardeningMiddleware
 from app.platform.router import platform_router
 from app.shared.rbac.seeder import seed_initial_super_admin
 from app.public.jobs_router import router as public_jobs_router
-
+from app.webhooks.cashfree import router as cashfree_webhook_router
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
@@ -51,7 +51,7 @@ app.add_middleware(
 app.include_router(admin_router, prefix=settings.API_V1_PREFIX)
 app.include_router(platform_router, prefix=settings.API_V1_PREFIX)
 app.include_router(public_jobs_router, prefix=settings.API_V1_PREFIX)
-
+app.include_router(cashfree_webhook_router, prefix=settings.API_V1_PREFIX)
 
 @app.get("/health", tags=["System"])
 async def health_check():

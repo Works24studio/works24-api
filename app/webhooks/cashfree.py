@@ -1,0 +1,56 @@
+import json
+from fastapi import APIRouter, Depends, Header, Request, status
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.database import get_db
+from app.core.exceptions import PermissionDeniedError
+from app.platform.modules.billing.cashfree_client import verify_cashfree_webhook_signature
+from app.platform.modules.billing.service import PlatformBillingService
+from app.shared.models.billing import BillingPayment
+
+router = APIRouter(prefix="/webhooks", tags=["Payment Webhooks"])
+
+
+@router.post("/cashfree", status_code=status.HTTP_200_OK)
+async def handle_cashfree_webhook(
+    request: Request,
+    x_webhook_signature: str | None = Header(default=None),
+    x_webhook_timestamp: str | None = Header(default=None),
+    db: AsyncSession = Depends(get_db),
+):
+    raw_body = await request.body()
+    if not verify_cashfree_webhook_signature(raw_body, x_webhook_timestamp, x_webhook_signature):
+        raise PermissionDeniedError("Invalid Cashfree webhook signature.")
+
+    payload = json.loads(raw_body.decode("utf-8"))
+    event_type = str(payload.get("type") or "")
+    data = payload.get("data") or {}
+    order = data.get("order") or {}
+    payment_data = data.get("payment") or {}
+    order_id = str(order.get("order_id") or "")
+
+    if not order_id:
+        return {"received": True}
+
+    if event_type == "PAYMENT_SUCCESS_WEBHOOK" or str(payment_data.get("payment_status")).upper() == "SUCCESS":
+        cf_payment_id = str(payment_data.get("cf_payment_id") or "")
+        await PlatformBillingService.finalize_paid_order(
+            db=db,
+            cashfree_order_id=order_id,
+            cashfree_payment_id=cf_payment_id or None,
+            gateway_payload=payload,
+        )
+    elif event_type in ("PAYMENT_FAILED_WEBHOOK", "PAYMENT_USER_DROPPED_WEBHOOK"):
+        payment = (
+            await db.execute(
+                select(BillingPayment).where(BillingPayment.cashfree_order_id == order_id)
+            )
+        ).scalar_one_or_none()
+        if payment and payment.status == "CREATED":
+            payment.status = "FAILED"
+            payment.failure_reason = str(payment_data.get("payment_message") or event_type)
+            payment.gateway_payload_json = payload
+            await db.commit()
+
+    return {"received": True, "order_id": order_id}

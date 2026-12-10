@@ -14,6 +14,17 @@ from app.shared.models.engagement import (
     CandidateVisibilitySetting,
     SavedJob,
 )
+from app.shared.models.billing import (
+    BillingInvoice,
+    BillingPayment,
+    BillingPlan,
+    CompanyCreditLedger,
+    CompanyCreditWallet,
+    CompanyGstProfile,
+    CompanySubscription,
+    PromoCoupon,
+    PromoCouponRedemption,
+)
 
 __all__ = [
     "Base",
@@ -41,4 +52,13 @@ __all__ = [
     "CandidateProfileView",
     "CandidateVisibilitySetting",
     "SavedJob",
+   "BillingPlan" ,
+        "CompanyGstProfile",
+       "PromoCoupon" ,
+        "CompanySubscription",
+        "BillingPayment",
+        "BillingInvoice",
+        "CompanyCreditWallet",
+        "CompanyCreditLedger",
+        "PromoCouponRedemption",
 ]
