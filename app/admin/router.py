@@ -7,9 +7,11 @@ from app.admin.modules.job_moderation.router import router as admin_job_moderati
 from app.admin.modules.application_governance.router import router as admin_application_governance_router
 from app.admin.modules.support_crm.router import router as admin_support_crm_router
 from app.admin.modules.crm_governance.router import router as admin_crm_governance_router
+from app.admin.modules.overview.router import router as admin_overview_router
 
 admin_router = APIRouter(prefix="/admin")
 admin_router.include_router(admin_auth_router)
+admin_router.include_router(admin_overview_router)
 admin_router.include_router(employer_governance_router)
 admin_router.include_router(candidate_governance_router)
 admin_router.include_router(cv_intelligence_governance_router)
