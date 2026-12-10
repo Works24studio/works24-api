@@ -25,6 +25,7 @@ flower==2.0.1
 packaging>=24.0
 
 # CV Parsing, Fuzzy Matching & S3 Storage
+openpyxl==3.1.5
 pypdf>=5.0.0
 pymupdf==1.24.14
 python-docx>=1.1.0
