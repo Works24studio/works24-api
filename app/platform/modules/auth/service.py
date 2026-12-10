@@ -3,12 +3,13 @@ import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.email import (
+    send_email,
     send_password_changed_alert_email,
     send_password_reset_otp_email,
     send_verification_otp_email,
@@ -674,3 +675,96 @@ class PlatformAuthService:
                 portal_label="Works24",
             )
         )
+
+    @staticmethod
+    async def delete_own_account(
+        db: AsyncSession,
+        user: User,
+        password: str,
+        confirmation_text: str,
+        reason: str | None = None,
+    ) -> dict:
+        if confirmation_text.strip().upper() != "DELETE":
+            raise Works24Exception(
+                message='Please type "DELETE" in the confirmation field to permanently delete your account.',
+                status_code=400,
+                code="CONFIRMATION_TEXT_INVALID",
+            )
+
+        record = await PlatformAuthRepository.get_user_with_credential(db, user.email)
+        if not record:
+            raise InvalidCredentialsError("Account credentials not found.")
+
+        db_user, credential = record
+        if not verify_password(password, credential.password_hash):
+            raise InvalidCredentialsError(
+                "Incorrect password. Please enter your current password to confirm account deletion."
+            )
+
+        auth_ctx = await PermissionService.get_user_authorization_context(db=db, user_id=db_user.id)
+        if RoleName.SUPER_ADMIN.value in auth_ctx.global_roles:
+            raise Works24Exception(
+                message="Super Admin accounts cannot be self-deleted.",
+                status_code=403,
+                code="SUPER_ADMIN_PROTECTED",
+            )
+
+        target_id = db_user.id
+        target_email = db_user.email
+        cleaned_reason = (reason or "User requested permanent self-deletion").strip()
+
+        # Find companies where this user is a member; delete orphaned companies if no members remain
+        member_company_ids = (
+            await db.execute(
+                select(CompanyMember.company_id).where(CompanyMember.user_id == target_id)
+            )
+        ).scalars().all()
+
+        await db.execute(delete(RefreshToken).where(RefreshToken.user_id == target_id))
+        await db.execute(delete(UserCredential).where(UserCredential.user_id == target_id))
+        await db.execute(delete(UserRoleAssignment).where(UserRoleAssignment.user_id == target_id))
+        await db.execute(delete(CompanyMember).where(CompanyMember.user_id == target_id))
+        await db.execute(delete(CandidateProfile).where(CandidateProfile.user_id == target_id))
+        await db.flush()
+
+        for cid in set(member_company_ids):
+            remaining = (
+                await db.execute(
+                    select(func.count(CompanyMember.id)).where(CompanyMember.company_id == cid)
+                )
+            ).scalar_one()
+            if remaining == 0:
+                comp = (await db.execute(select(Company).where(Company.id == cid))).scalar_one_or_none()
+                if comp:
+                    await db.delete(comp)
+
+        await log_audit_event(
+            db=db,
+            actor_user_id=None,
+            action=f"USER_SELF_DELETED ({target_email}): {cleaned_reason[:120]}",
+            resource_type="USER",
+            resource_id=None,
+        )
+
+        await db.delete(db_user)
+        await db.commit()
+
+        await cache_delete_pattern(f"auth:user_status:{target_id}")
+        await cache_delete_pattern(f"auth:perm:{target_id}:*")
+
+        _fire_and_forget_email(
+            send_email(
+                to_email=target_email,
+                subject="Your Works24 Account Has Been Permanently Deleted",
+                html_body=(
+                    "<p>Hello,</p>"
+                    "<p>As requested, your Works24 account and associated personal profile data have been permanently removed from our system.</p>"
+                    "<p>Thank you for using Works24.</p>"
+                ),
+            )
+        )
+
+        return {
+            "deleted": True,
+            "message": "Your Works24 account has been permanently deleted.",
+        }

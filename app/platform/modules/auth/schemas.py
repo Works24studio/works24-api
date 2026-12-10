@@ -181,3 +181,8 @@ class ResetPasswordRequest(BaseModel):
     def validate_match(self) -> None:
         if self.new_password != self.confirm_password:
             raise ValueError("Your new password and confirmation password don't match.")
+
+class DeleteOwnAccountRequest(BaseModel):
+    password: str = Field(..., min_length=1, max_length=128)
+    confirmation_text: str = Field(..., min_length=1, max_length=32)
+    reason: str | None = Field(default=None, max_length=500)

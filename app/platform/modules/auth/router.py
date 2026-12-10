@@ -18,6 +18,7 @@ from app.platform.modules.auth.schemas import (
     RoleSwitchRequest,
     SendOtpRequest,
     VerifyOtpRequest,
+    DeleteOwnAccountRequest,
 )
 from app.platform.modules.auth.service import PlatformAuthService
 from app.shared.guards.platform_guard import get_current_platform_user
@@ -177,3 +178,17 @@ async def platform_me(
     db: AsyncSession = Depends(get_db),
 ):
     return await PlatformAuthService.get_user_summary(db=db, user=current_user)
+
+@router.delete("/account", status_code=status.HTTP_200_OK)
+async def delete_own_platform_account(
+    payload: DeleteOwnAccountRequest,
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformAuthService.delete_own_account(
+        db=db,
+        user=current_user,
+        password=payload.password,
+        confirmation_text=payload.confirmation_text,
+        reason=payload.reason,
+    )
