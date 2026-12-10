@@ -35,7 +35,7 @@ class AdminReportRequest(BaseModel):
     account_type: str | None = None
     status: str | None = None
     plan: str | None = None
-    mask_pii: bool = True
+    mask_pii: bool = False
 
 
 class AdminReportPreviewResponse(BaseModel):
