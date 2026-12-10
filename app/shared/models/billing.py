@@ -311,91 +311,103 @@ DEFAULT_BILLING_PLANS: list[dict] = [
     },
     {
         "code": "STARTER",
-        "name": "Starter Hiring",
-        "tagline": "Ideal for growing teams hiring for immediate roles",
-        "price_monthly_inr": Decimal("1499.00"),
-        "price_annual_inr": Decimal("14990.00"),
+        "name": "Starter",
+        "tagline": "5 job postings per month • 7-day validity per job",
+        "price_monthly_inr": Decimal("499.00"),
+        "price_annual_inr": Decimal("4488.00"),
         "trial_days": 0,
         "job_post_credits": 5,
         "resume_unlock_credits": 50,
         "validity_days": 30,
         "features_json": [
-            "5 active job postings per cycle",
-            "50 candidate profile & resume unlocks",
-            "AI Match Score candidate sorting",
-            "Standard email & helpdesk support",
+            "5 job postings per month",
+            "7-day validity per job",
+            "Unlimited incoming applications",
+            "Employer dashboard access",
+            "Company profile",
+            "Email notifications",
+            "No long-term commitment",
+            "Basic AI candidate matching",
+            "Candidate shortlisting",
+            "Application management",
         ],
         "is_popular": False,
         "sort_order": 1,
     },
     {
         "code": "GROWTH",
-        "name": "Growth Pro",
-        "tagline": "Most popular for active recruitment teams & consultancies",
-        "price_monthly_inr": Decimal("3999.00"),
-        "price_annual_inr": Decimal("39990.00"),
+        "name": "Growth",
+        "tagline": "15 job postings per month • 15-day validity per job",
+        "price_monthly_inr": Decimal("1299.00"),
+        "price_annual_inr": Decimal("11688.00"),
         "trial_days": 0,
-        "job_post_credits": 20,
-        "resume_unlock_credits": 250,
+        "job_post_credits": 15,
+        "resume_unlock_credits": 150,
         "validity_days": 30,
         "features_json": [
-            "20 active job postings + priority listing boost",
-            "250 candidate profile & resume unlocks",
-            "Multi-recruiter team seats & agency client masking",
-            "Exportable Excel & PDF recruitment analytics",
+            "15 job postings per month",
+            "15-day validity per job",
+            "Unlimited incoming applications",
+            "Employer dashboard access",
+            "Company profile",
+            "Email notifications",
+            "No long-term commitment",
+            "Basic AI candidate matching",
+            "Candidate shortlisting",
+            "Application management",
+            "Full 100-Point AI Match Score",
+            "100 Direct WhatsApp & Call unlocks",
+            "Priority search placement",
+            "Instant candidate alerts",
         ],
         "is_popular": True,
         "sort_order": 2,
     },
     {
-        "code": "SCALE",
-        "name": "Scale Unlimited",
-        "tagline": "High-volume hiring with dedicated account governance",
-        "price_monthly_inr": Decimal("8999.00"),
-        "price_annual_inr": Decimal("89990.00"),
+        "code": "PRO",
+        "name": "Pro",
+        "tagline": "40 job postings per month • 30-day validity per job",
+        "price_monthly_inr": Decimal("2999.00"),
+        "price_annual_inr": Decimal("26988.00"),
         "trial_days": 0,
-        "job_post_credits": 60,
-        "resume_unlock_credits": 800,
+        "job_post_credits": 40,
+        "resume_unlock_credits": 300,
         "validity_days": 30,
         "features_json": [
-            "60 active job postings across multiple cities",
-            "800 candidate profile & resume unlocks",
-            "Full B2B GST Input Tax Credit (Section 16 CGST) invoicing",
-            "Priority SLA support & dedicated specialist",
+            "40 job postings per month",
+            "30-day validity per job",
+            "Unlimited incoming applications",
+            "Employer dashboard access",
+            "Company profile",
+            "Email notifications",
+            "No long-term commitment",
+            "Basic AI candidate matching",
+            "Candidate shortlisting",
+            "Application management",
+            "Full 100-Point AI Match Score",
+            "100 Direct WhatsApp & Call unlocks",
+            "Priority search placement",
+            "Instant candidate alerts",
+            "300 CV Database contact unlocks",
+            "AI Auto-Invite top 50 candidates/job",
+            "Verified Employer badge",
+            "Up to 3 HR logins & CSV export",
         ],
         "is_popular": False,
         "sort_order": 3,
-    },
-    {
-        "code": "ENTERPRISE",
-        "name": "Enterprise Suite",
-        "tagline": "Custom talent pipelines for large enterprises & agencies",
-        "price_monthly_inr": Decimal("19999.00"),
-        "price_annual_inr": Decimal("199990.00"),
-        "trial_days": 0,
-        "job_post_credits": 200,
-        "resume_unlock_credits": 3000,
-        "validity_days": 30,
-        "features_json": [
-            "200 active job postings & unlimited team seats",
-            "3,000 candidate profile & resume unlocks",
-            "Custom recruitment analytics & scheduled reports",
-            "24/7 priority escalation support",
-        ],
-        "is_popular": False,
-        "sort_order": 4,
     },
 ]
 
 
 async def seed_default_billing_plans(db: AsyncSession) -> None:
-    existing_codes = set(
-        (await db.execute(select(BillingPlan.code))).scalars().all()
-    )
-    added = False
-    for p in DEFAULT_BILLING_PLANS:
-        if p["code"] not in existing_codes:
-            db.add(BillingPlan(**p))
-            added = True
-    if added:
+    existing_plans = {
+        p.code: p for p in (await db.execute(select(BillingPlan))).scalars().all()
+    }
+    changed = False
+    for item in DEFAULT_BILLING_PLANS:
+        existing = existing_plans.get(item["code"])
+        if not existing:
+            db.add(BillingPlan(**item))
+            changed = True
+    if changed:
         await db.commit()
