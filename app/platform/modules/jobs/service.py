@@ -9,7 +9,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
-from app.core.redis import cache_delete_pattern, cache_get_json, cache_set_json, get_redis
+from app.core.redis import cache_delete, cache_delete_pattern, cache_get_json, cache_set_json, get_redis
+from app.platform.modules.billing.service import PlatformBillingService
 from app.platform.modules.candidate.repository import CandidateRepository
 from app.platform.modules.jobs.constants import (
     DEPARTMENTS,
@@ -459,6 +460,11 @@ class JobService:
         payload: JobPublishRequest,
         job_id: UUID | None = None,
     ) -> dict:
+        # 1. Server-side entitlement gate (blocks NO_PLAN / TRIAL_EXPIRED with HTTP 402)
+        await PlatformBillingService.assert_company_entitlement_active(
+            db=db, company_id=company_id
+        )
+
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
             raise ResourceNotFoundError("We couldn't find your company workspace.")
@@ -517,7 +523,19 @@ class JobService:
         job.status = "PENDING_REVIEW"
         job.moderation_notes = None
 
+        # Flush to assign job.id before atomic credit deduction; if 402 is raised, transaction rolls back cleanly
         await db.flush()
+
+        credit_res = await PlatformBillingService.consume_company_credit(
+            db=db,
+            company_id=company.id,
+            actor_user_id=user.id,
+            credit_type="JOB_CREDIT",
+            amount=1,
+            reason=f"Job Published: {job.job_title[:120]}",
+            reference_id=f"JOB:{job.id}",
+        )
+
         await log_audit_event(
             db=db,
             actor_user_id=user.id,
@@ -526,11 +544,15 @@ class JobService:
             resource_id=job.id,
         )
         await db.commit()
+
+        await cache_delete(f"billing:entitlement:{company.id}")
         await JobService._invalidate_job_caches(company.id)
         refreshed = await JobRepository.get_employer_job(db, job.id, company.id)
         return {
             "message": "Your job has been submitted for review and will go live once approved.",
             "job": JobService.serialize_employer_job(refreshed),
+            "credit_deducted": credit_res.get("deducted", False),
+            "job_credits_remaining": credit_res.get("balance_after"),
         }
 
     @staticmethod
@@ -541,6 +563,11 @@ class JobService:
         user: User,
         payload: JobLifecycleStatusRequest,
     ) -> dict:
+        if payload.status == "PUBLISHED":
+            await PlatformBillingService.assert_company_entitlement_active(
+                db=db, company_id=company_id
+            )
+
         job = await JobRepository.get_employer_job(db, job_id, company_id)
         if not job:
             raise ResourceNotFoundError("We couldn't find that job posting.")

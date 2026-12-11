@@ -97,7 +97,6 @@ def require_company_permission(permission: PermissionCode) -> Callable:
         db: AsyncSession = Depends(get_db),
     ) -> CompanyScopedPrincipal:
         if not x_company_id:
-            # Check if this user has ANY registered employer workspace before asking them to select one
             has_any_company = (
                 await db.execute(
                     select(CompanyMember.id)
@@ -145,5 +144,27 @@ def require_company_permission(permission: PermissionCode) -> Callable:
 
         await cache_set_json(perm_cache_key, True, ttl_seconds=60)
         return CompanyScopedPrincipal(user=user, company_id=company_uuid)
+
+    return _guard
+
+
+def require_active_billing_entitlement(permission: PermissionCode) -> Callable:
+    """
+    Combines company-scoped RBAC with server-enforced billing entitlement.
+    Blocks expired trials/plans or workspaces without an active plan (HTTP 402).
+    """
+    company_guard = require_company_permission(permission)
+
+    async def _guard(
+        principal: CompanyScopedPrincipal = Depends(company_guard),
+        db: AsyncSession = Depends(get_db),
+    ) -> CompanyScopedPrincipal:
+        from app.platform.modules.billing.service import PlatformBillingService
+
+        await PlatformBillingService.assert_company_entitlement_active(
+            db=db,
+            company_id=principal.company_id,
+        )
+        return principal
 
     return _guard

@@ -40,6 +40,18 @@ async def get_public_or_company_plans(
     return await PlatformBillingService.list_plans(db=db, company_id=comp_uuid)
 
 
+@router.post("/free/activate", status_code=status.HTTP_200_OK)
+async def activate_company_free_plan(
+    principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.COMPANY_PROFILE_WRITE)),
+    db: AsyncSession = Depends(get_db),
+):
+    return await PlatformBillingService.activate_free_plan(
+        db=db,
+        user=principal.user,
+        company_id=principal.company_id,
+    )
+
+
 @router.get("/gstin/lookup", status_code=status.HTTP_200_OK)
 async def lookup_gstin(
     gstin: str = Query(..., min_length=15, max_length=15),

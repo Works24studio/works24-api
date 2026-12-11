@@ -19,6 +19,7 @@ from app.platform.modules.applications.schemas import (
     AtsStageTransitionRequest,
     JobApplyRequest,
 )
+from app.platform.modules.billing.service import PlatformBillingService
 from app.platform.modules.candidate.repository import CandidateRepository
 from app.platform.modules.candidate.tenure_engine import format_tenure_label
 from app.platform.modules.engagement.repository import EngagementRepository
@@ -26,6 +27,7 @@ from app.platform.modules.jobs.matching_engine import score_job_for_candidate
 from app.platform.modules.jobs.repository import JobRepository
 from app.platform.modules.jobs.service import JobService
 from app.shared.models.application import ApplicationStatusEvent, JobApplication
+from app.shared.models.engagement import CandidateVisibilitySetting
 from app.shared.models.user import User
 
 ALLOWED_ATS_TRANSITIONS: dict[str, set[str]] = {
@@ -127,6 +129,7 @@ class ApplicationService:
         profile,
         candidate_user: User,
         include_full_profile: bool = False,
+        mask_contact_and_cv: bool = False,
     ) -> dict:
         file_ext = (
             (app.cv_filename_snapshot or "").rsplit(".", 1)[-1].lower()
@@ -134,13 +137,17 @@ class ApplicationService:
             else None
         )
         signed_cv_url = (
-            generate_signed_cv_url(
-                app.cv_public_id_snapshot,
-                expires_in_seconds=900,
-                file_ext=file_ext,
+            None
+            if mask_contact_and_cv
+            else (
+                generate_signed_cv_url(
+                    app.cv_public_id_snapshot,
+                    expires_in_seconds=900,
+                    file_ext=file_ext,
+                )
+                if app.cv_public_id_snapshot
+                else None
             )
-            if app.cv_public_id_snapshot
-            else None
         )
         raw_exps = _safe_loaded_list(profile, "experiences")
         raw_skills = _safe_loaded_list(profile, "skills")
@@ -160,6 +167,7 @@ class ApplicationService:
             "application_id": app.id,
             "job_id": app.job_id,
             "status": app.status,
+            "contact_locked": mask_contact_and_cv,
             "ai_match_score": app.ai_match_score,
             "ai_match_summary": app.ai_match_summary,
             "skill_gap": app.skill_gap_snapshot,
@@ -211,17 +219,29 @@ class ApplicationService:
                 "skills": [s.canonical_name for s in raw_skills],
                 "cv_filename": app.cv_filename_snapshot,
                 "cv_signed_download_url": signed_cv_url,
-                "linkedin_url": getattr(profile, "linkedin_url", None),
-                "portfolio_url": (
-                    getattr(profile, "portfolio_github_url", None)
-                    or getattr(profile, "portfolio_url", None)
-                    or getattr(profile, "github_url", None)
+                "linkedin_url": (
+                    None
+                    if mask_contact_and_cv
+                    else getattr(profile, "linkedin_url", None)
                 ),
-                "email": candidate_user.email,
-                "phone": candidate_user.phone,
+                "portfolio_url": (
+                    None
+                    if mask_contact_and_cv
+                    else (
+                        getattr(profile, "portfolio_github_url", None)
+                        or getattr(profile, "portfolio_url", None)
+                        or getattr(profile, "github_url", None)
+                    )
+                ),
+                "email": (
+                    "Locked — Activate plan to view"
+                    if mask_contact_and_cv
+                    else candidate_user.email
+                ),
+                "phone": None if mask_contact_and_cv else candidate_user.phone,
             },
         }
-        if include_full_profile:
+        if include_full_profile and not mask_contact_and_cv:
             raw_edus = _safe_loaded_list(profile, "educations")
             raw_projects = _safe_loaded_list(profile, "projects")
             raw_certs = _safe_loaded_list(profile, "certifications")
@@ -507,6 +527,10 @@ class ApplicationService:
         application_id: UUID,
         actor_user: User,
     ) -> dict:
+        await PlatformBillingService.assert_company_entitlement_active(
+            db=db, company_id=company_id
+        )
+
         record = await ApplicationRepository.get_employer_application_detail(
             db, application_id, company_id
         )
@@ -552,7 +576,11 @@ class ApplicationService:
             await db.commit()
 
         return ApplicationService.serialize_ats_applicant(
-            app, profile, cand_user, include_full_profile=True
+            app,
+            profile,
+            cand_user,
+            include_full_profile=True,
+            mask_contact_and_cv=False,
         )
 
     @staticmethod
@@ -564,6 +592,10 @@ class ApplicationService:
         payload: AtsStageTransitionRequest,
         background_tasks: BackgroundTasks,
     ) -> dict:
+        await PlatformBillingService.assert_company_entitlement_active(
+            db=db, company_id=company_id
+        )
+
         record = await ApplicationRepository.get_employer_application_detail(
             db, application_id, company_id
         )
@@ -600,8 +632,20 @@ class ApplicationService:
                 payload.recruiter_internal_notes.strip()
             )
 
+        # Respect candidate notification opt-out preference from engagement settings
+        vis_pref = (
+            await db.execute(
+                select(
+                    CandidateVisibilitySetting.application_status_emails_enabled
+                ).where(
+                    CandidateVisibilitySetting.candidate_profile_id == profile.id
+                )
+            )
+        ).scalar_one_or_none()
+        can_email_candidate = True if vis_pref is None else bool(vis_pref)
+
         email_pkg = None
-        if cand_user.id != actor_user.id:
+        if cand_user.id != actor_user.id and can_email_candidate:
             job_card = JobService.serialize_public_job_card(app.job)
             email_pkg = build_candidate_stage_update_email(
                 candidate_name=profile.full_name,
@@ -648,5 +692,9 @@ class ApplicationService:
         if refreshed:
             app, profile, cand_user = refreshed
         return ApplicationService.serialize_ats_applicant(
-            app, profile, cand_user, include_full_profile=True
+            app,
+            profile,
+            cand_user,
+            include_full_profile=True,
+            mask_contact_and_cv=False,
         )

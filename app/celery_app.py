@@ -19,6 +19,7 @@ celery_app = Celery(
         "app.worker.tasks.support_tasks",
         "app.worker.tasks.digest_tasks",
         "app.worker.tasks.cleanup_tasks",
+        "app.worker.tasks.billing_reminders",
     ],
 )
 
@@ -66,6 +67,7 @@ celery_app.conf.update(
     ),
     task_routes={
         "app.worker.tasks.email_tasks.*": {"queue": "notifications"},
+        "app.worker.tasks.billing_reminders.*": {"queue": "notifications"},
         "app.worker.tasks.digest_tasks.*": {"queue": "matching"},
         "app.worker.tasks.job_tasks.*": {"queue": "default"},
         "app.worker.tasks.support_tasks.*": {"queue": "default"},
@@ -85,6 +87,10 @@ celery_app.conf.update(
         "send-daily-candidate-ai-digests": {
             "task": "app.worker.tasks.digest_tasks.send_daily_candidate_ai_digests",
             "schedule": crontab(hour=9, minute=0),  # 09:00 AM IST daily
+        },
+        "process-expired-billing-and-trial-reminders": {
+            "task": "app.worker.tasks.billing_reminders.process_expired_trials_and_send_daily_reminders",
+            "schedule": crontab(minute=30, hour="*/6"),  # Every 6 hours (emails capped at 1x/24h)
         },
         "purge-expired-refresh-tokens-weekly": {
             "task": "app.worker.tasks.cleanup_tasks.purge_expired_refresh_tokens",

@@ -8,6 +8,7 @@ from app.core.exceptions import ResourceNotFoundError
 from app.platform.modules.applications.repository import ApplicationRepository
 from app.platform.modules.applications.schemas import AtsStageTransitionRequest
 from app.platform.modules.applications.service import ApplicationService
+from app.platform.modules.billing.service import PlatformBillingService
 from app.platform.modules.jobs.repository import JobRepository
 from app.shared.guards.platform_guard import CompanyScopedPrincipal, require_company_permission
 from app.shared.rbac.constants import PermissionCode
@@ -31,7 +32,12 @@ async def list_company_applicants_talent_database(
     principal: CompanyScopedPrincipal = Depends(require_company_permission(PermissionCode.APPLICATION_REVIEW)),
     db: AsyncSession = Depends(get_db),
 ):
-    """Cross-job Talent & Applicants Database for Recruiters with full profile preview & stage counts."""
+    """Cross-job Talent & Applicants Database for Recruiters with entitlement-aware PII masking."""
+    billing_status = await PlatformBillingService.get_company_billing_status(
+        db=db, company_id=principal.company_id
+    )
+    mask_pii = billing_status.is_locked or billing_status.entitlement_state == "NO_PLAN"
+
     rows, total, stage_counts = await ApplicationRepository.list_company_applicants_talent_pool(
         db=db,
         company_id=principal.company_id,
@@ -47,7 +53,13 @@ async def list_company_applicants_talent_database(
     )
     items = []
     for app, prof, usr, job in rows:
-        serialized = ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=True)
+        serialized = ApplicationService.serialize_ats_applicant(
+            app,
+            prof,
+            usr,
+            include_full_profile=not mask_pii,
+            mask_contact_and_cv=mask_pii,
+        )
         serialized["job_title"] = job.job_title
         serialized["department"] = job.department
         serialized["job_location"] = job.job_location
@@ -57,6 +69,7 @@ async def list_company_applicants_talent_database(
         "total": total,
         "limit": limit,
         "offset": offset,
+        "contact_locked": mask_pii,
         "stage_counts": stage_counts,
         "items": items,
     }
@@ -78,6 +91,11 @@ async def list_job_applicants_ranked(
     if not job:
         raise ResourceNotFoundError("We couldn't find that job posting in your company workspace.")
 
+    billing_status = await PlatformBillingService.get_company_billing_status(
+        db=db, company_id=principal.company_id
+    )
+    mask_pii = billing_status.is_locked or billing_status.entitlement_state == "NO_PLAN"
+
     rows, total = await ApplicationRepository.list_job_applicants_for_employer(
         db=db,
         job_id=job.id,
@@ -86,7 +104,7 @@ async def list_job_applicants_ranked(
         sort_by=sort_by,
         limit=limit,
         offset=offset,
-        include_full_profile=True,
+        include_full_profile=not mask_pii,
     )
     return {
         "job_id": job.id,
@@ -94,7 +112,17 @@ async def list_job_applicants_ranked(
         "total": total,
         "limit": limit,
         "offset": offset,
-        "items": [ApplicationService.serialize_ats_applicant(app, prof, usr, include_full_profile=True) for app, prof, usr in rows],
+        "contact_locked": mask_pii,
+        "items": [
+            ApplicationService.serialize_ats_applicant(
+                app,
+                prof,
+                usr,
+                include_full_profile=not mask_pii,
+                mask_contact_and_cv=mask_pii,
+            )
+            for app, prof, usr in rows
+        ],
     }
 
 

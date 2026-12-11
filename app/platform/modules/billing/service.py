@@ -2,6 +2,7 @@ import base64
 import secrets
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from typing import Literal
 from uuid import UUID
 
 from sqlalchemy import func, or_, select
@@ -69,6 +70,262 @@ def _build_cashfree_notify_url() -> str:
 
 class PlatformBillingService:
     @staticmethod
+    async def assert_company_entitlement_active(
+        db: AsyncSession,
+        company_id: UUID,
+    ) -> BillingStatusResponse:
+        """
+        Server-side entitlement gate. Raises HTTP 402 PAYMENT_REQUIRED if the workspace
+        has an expired trial/plan or has not activated any plan yet.
+        """
+        status = await PlatformBillingService.get_company_billing_status(
+            db=db, company_id=company_id
+        )
+        if status.is_locked:
+            raise Works24Exception(
+                message=status.lock_message
+                or "Your Works24 trial or subscription has ended. Please choose a plan to continue.",
+                status_code=402,
+                code="TRIAL_EXPIRED_PAYMENT_REQUIRED",
+            )
+        if status.entitlement_state == "NO_PLAN":
+            raise Works24Exception(
+                message="Please activate a plan or start your 7-day ₹1 trial before using this hiring feature.",
+                status_code=402,
+                code="PLAN_REQUIRED",
+            )
+        return status
+
+    @staticmethod
+    async def consume_company_credit(
+        db: AsyncSession,
+        company_id: UUID,
+        actor_user_id: UUID,
+        credit_type: Literal["JOB_CREDIT", "RESUME_CREDIT"],
+        amount: int,
+        reason: str,
+        reference_id: str,
+    ) -> dict:
+        """
+        Atomically verifies active entitlement, checks idempotency by reference_id,
+        locks the company wallet (FOR UPDATE), deducts credits, and writes a ledger entry.
+        Caller owns db.commit() and should clear billing:entitlement:{company_id} after commit.
+        """
+        if amount <= 0:
+            raise ValueError("Credit consumption amount must be positive.")
+
+        await PlatformBillingService.assert_company_entitlement_active(
+            db=db, company_id=company_id
+        )
+
+        # Idempotency guard: never charge the same reference_id twice
+        already_charged = (
+            await db.execute(
+                select(CompanyCreditLedger.id)
+                .where(
+                    CompanyCreditLedger.company_id == company_id,
+                    CompanyCreditLedger.credit_type == credit_type,
+                    CompanyCreditLedger.reference_id == reference_id,
+                    CompanyCreditLedger.delta < 0,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if already_charged:
+            return {"deducted": False, "already_charged": True}
+
+        wallet = (
+            await db.execute(
+                select(CompanyCreditWallet)
+                .where(CompanyCreditWallet.company_id == company_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not wallet:
+            wallet = CompanyCreditWallet(
+                company_id=company_id,
+                job_credits_balance=0,
+                resume_credits_balance=0,
+            )
+            db.add(wallet)
+            await db.flush()
+
+        if credit_type == "JOB_CREDIT":
+            if wallet.job_credits_balance < amount:
+                raise Works24Exception(
+                    message="You have 0 job posting credits remaining. Upgrade your plan to publish more jobs.",
+                    status_code=402,
+                    code="INSUFFICIENT_JOB_CREDITS",
+                )
+            wallet.job_credits_balance -= amount
+            balance_after = wallet.job_credits_balance
+        else:
+            if wallet.resume_credits_balance < amount:
+                raise Works24Exception(
+                    message="You have 0 resume unlock credits remaining. Upgrade your plan to unlock more candidate contacts.",
+                    status_code=402,
+                    code="INSUFFICIENT_RESUME_CREDITS",
+                )
+            wallet.resume_credits_balance -= amount
+            balance_after = wallet.resume_credits_balance
+
+        db.add(
+            CompanyCreditLedger(
+                company_id=company_id,
+                actor_user_id=actor_user_id,
+                credit_type=credit_type,
+                delta=-amount,
+                balance_after=balance_after,
+                reason=reason[:255],
+                reference_id=reference_id[:64],
+            )
+        )
+        return {
+            "deducted": True,
+            "already_charged": False,
+            "balance_after": balance_after,
+        }
+
+    @staticmethod
+    async def activate_free_plan(
+        db: AsyncSession,
+        user: User,
+        company_id: UUID,
+    ) -> dict:
+        """
+        Server-side activation for the ₹0 FREE plan without touching Cashfree PG.
+        Enforces 1-time free tier activation per company and blocks downgrade if
+        an active paid or trial subscription is already running.
+        """
+        await seed_default_billing_plans(db)
+        free_plan = (
+            await db.execute(
+                select(BillingPlan).where(
+                    BillingPlan.code == "FREE",
+                    BillingPlan.is_active.is_(True),
+                )
+            )
+        ).scalar_one_or_none()
+        if not free_plan:
+            raise ResourceNotFoundError("The Free plan is currently unavailable.")
+
+        now = datetime.now(timezone.utc)
+
+        active_sub = (
+            await db.execute(
+                select(CompanySubscription)
+                .options(selectinload(CompanySubscription.plan))
+                .where(
+                    CompanySubscription.company_id == company_id,
+                    CompanySubscription.status.in_(["ACTIVE", "TRIAL_ACTIVE"]),
+                    CompanySubscription.current_period_end > now,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if active_sub:
+            raise Works24Exception(
+                message=f"Your workspace already has an active plan ({active_sub.plan.name if active_sub.plan else active_sub.status}).",
+                status_code=400,
+                code="ACTIVE_PLAN_EXISTS",
+            )
+
+        prior_free = (
+            await db.execute(
+                select(CompanySubscription.id)
+                .where(
+                    CompanySubscription.company_id == company_id,
+                    CompanySubscription.plan_id == free_plan.id,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if prior_free:
+            raise Works24Exception(
+                message="Your organisation has already activated the Free starter tier. Please upgrade to a paid plan to continue.",
+                status_code=400,
+                code="FREE_PLAN_ALREADY_USED",
+            )
+
+        end_dt = now + timedelta(days=free_plan.validity_days or 30)
+        sub = CompanySubscription(
+            company_id=company_id,
+            initiated_by_user_id=user.id,
+            plan_id=free_plan.id,
+            billing_cycle="MONTHLY",
+            status="ACTIVE",
+            is_trial=False,
+            current_period_start=now,
+            current_period_end=end_dt,
+        )
+        db.add(sub)
+        await db.flush()
+
+        wallet = (
+            await db.execute(
+                select(CompanyCreditWallet)
+                .where(CompanyCreditWallet.company_id == company_id)
+                .with_for_update()
+            )
+        ).scalar_one_or_none()
+        if not wallet:
+            wallet = CompanyCreditWallet(
+                company_id=company_id,
+                job_credits_balance=0,
+                resume_credits_balance=0,
+            )
+            db.add(wallet)
+            await db.flush()
+
+        if free_plan.job_post_credits > 0:
+            wallet.job_credits_balance += free_plan.job_post_credits
+            db.add(
+                CompanyCreditLedger(
+                    company_id=company_id,
+                    actor_user_id=user.id,
+                    credit_type="JOB_CREDIT",
+                    delta=free_plan.job_post_credits,
+                    balance_after=wallet.job_credits_balance,
+                    reason="Plan Activated: Free",
+                    reference_id="FREE_PLAN",
+                )
+            )
+
+        if free_plan.resume_unlock_credits > 0:
+            wallet.resume_credits_balance += free_plan.resume_unlock_credits
+            db.add(
+                CompanyCreditLedger(
+                    company_id=company_id,
+                    actor_user_id=user.id,
+                    credit_type="RESUME_CREDIT",
+                    delta=free_plan.resume_unlock_credits,
+                    balance_after=wallet.resume_credits_balance,
+                    reason="Plan Activated: Free",
+                    reference_id="FREE_PLAN",
+                )
+            )
+
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action="BILLING_FREE_PLAN_ACTIVATED",
+            resource_type="COMPANY_SUBSCRIPTION",
+            resource_id=sub.id,
+        )
+        await db.commit()
+        await cache_delete(f"billing:entitlement:{company_id}")
+
+        return {
+            "activated": True,
+            "plan_code": free_plan.code,
+            "plan_name": free_plan.name,
+            "current_period_end": end_dt,
+            "job_credits_balance": wallet.job_credits_balance,
+            "resume_credits_balance": wallet.resume_credits_balance,
+            "message": f"Free plan activated with {free_plan.job_post_credits} job posting credit.",
+        }
+
+    @staticmethod
     async def list_plans(db: AsyncSession, company_id: UUID | None = None) -> dict:
         await seed_default_billing_plans(db)
         plans = (
@@ -113,7 +370,7 @@ class PlatformBillingService:
         billing_cycle: str = "MONTHLY",
     ) -> dict:
         cycle = (billing_cycle or "MONTHLY").upper()
-        if cycle == "TRIAL" or (plan_code and plan_code.upper() == "TRIAL_1"):
+        if cycle == "TRIAL" or (plan_code and plan_code.upper() in ("TRIAL_1", "FREE")):
             return {"items": [], "best_coupon_code": None}
 
         base_amount: Decimal | None = None
@@ -243,7 +500,7 @@ class PlatformBillingService:
 
         discount = Decimal("0.00")
         coupon_obj: PromoCoupon | None = None
-        if payload.coupon_code and payload.coupon_code.strip() and cycle != "TRIAL":
+        if payload.coupon_code and payload.coupon_code.strip() and cycle != "TRIAL" and base_amount > Decimal("0.00"):
             code_clean = payload.coupon_code.strip().upper()
             coupon_obj = (
                 await db.execute(
@@ -337,6 +594,13 @@ class PlatformBillingService:
         company_id: UUID,
         payload: CreateCheckoutOrderRequest,
     ) -> dict:
+        if payload.plan_code.strip().upper() == "FREE":
+            raise Works24Exception(
+                message="The Free plan does not require Cashfree checkout. Use direct free-plan activation instead.",
+                status_code=400,
+                code="FREE_PLAN_USE_DIRECT_ACTIVATE",
+            )
+
         company = (await db.execute(select(Company).where(Company.id == company_id))).scalar_one_or_none()
         if not company:
             raise ResourceNotFoundError("Company workspace not found.")
@@ -384,6 +648,13 @@ class PlatformBillingService:
                 has_gst=gst_in.has_gst,
             ),
         )
+
+        if Decimal(str(quote["total_amount_inr"])) <= Decimal("0.00"):
+            raise Works24Exception(
+                message="Zero-value orders cannot be processed through Cashfree. Please activate the Free plan directly.",
+                status_code=400,
+                code="FREE_PLAN_USE_DIRECT_ACTIVATE",
+            )
 
         year = datetime.now(timezone.utc).year
         rand_hex = secrets.token_hex(4).upper()
@@ -553,7 +824,9 @@ class PlatformBillingService:
 
         wallet = (
             await db.execute(
-                select(CompanyCreditWallet).where(CompanyCreditWallet.company_id == payment.company_id)
+                select(CompanyCreditWallet)
+                .where(CompanyCreditWallet.company_id == payment.company_id)
+                .with_for_update()
             )
         ).scalar_one_or_none()
         if not wallet:

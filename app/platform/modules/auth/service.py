@@ -49,6 +49,7 @@ from app.platform.modules.auth.schemas import (
     validate_official_work_email,
 )
 from app.shared.guards.platform_guard import PLATFORM_TOKEN_AUDIENCE
+from app.shared.models.billing import CompanyCreditWallet
 from app.shared.models.candidate import CandidateProfile
 from app.shared.models.company import Company, CompanyMember
 from app.shared.models.rbac import UserRoleAssignment
@@ -124,13 +125,6 @@ class PlatformAuthService:
         auth_ctx,
         candidate_profile: CandidateProfile | None,
     ) -> dict:
-        """
-        Computes portal routing + MoM Items 18, 19 & 20 eligibility flags:
-        - MoM 19: Recruiters registered via company email cannot switch to Employee mode
-          unless they explicitly hold an active CANDIDATE role/profile.
-        - MoM 20: Employees without employer registration get explicit flag so frontend
-          shows the registration prompt instead of silently redirecting.
-        """
         has_employer_registration = len(auth_ctx.companies) > 0
         has_candidate_role = (
             RoleName.CANDIDATE.value in auth_ctx.global_roles or candidate_profile is not None
@@ -143,8 +137,6 @@ class PlatformAuthService:
             and bool(company_roles.intersection({RoleName.RECRUITER.value, RoleName.EMPLOYER_ADMIN.value}))
         )
 
-        # Recruiter registered via company email is restricted from switching to Employee mode
-        # unless they have an explicit CANDIDATE role assignment.
         can_switch_to_candidate = has_candidate_role and not (
             is_company_recruiter and RoleName.CANDIDATE.value not in auth_ctx.global_roles
         )
@@ -361,7 +353,6 @@ class PlatformAuthService:
                 code="EMAIL_ALREADY_REGISTERED",
             )
 
-        # Accept OTP verified under either employer_work_email or verify_email purpose
         otp_verified = await consume_email_otp_verified(
             normalized_email, purpose="employer_work_email"
         ) or await consume_email_otp_verified(normalized_email, purpose="verify_email")
@@ -384,7 +375,6 @@ class PlatformAuthService:
 
         db.add(UserCredential(user_id=user.id, password_hash=hash_password(payload.password)))
 
-        # Official work email is OTP-verified at signup -> mark company VERIFIED immediately
         company = Company(
             name=payload.organisation_name.strip(),
             account_type=payload.account_type,
@@ -397,6 +387,15 @@ class PlatformAuthService:
         )
         db.add(company)
         await db.flush()
+
+        # Auto-initialize company credit wallet on day 1 for atomic FOR UPDATE locking
+        db.add(
+            CompanyCreditWallet(
+                company_id=company.id,
+                job_credits_balance=0,
+                resume_credits_balance=0,
+            )
+        )
 
         db.add(
             CompanyMember(
@@ -713,7 +712,6 @@ class PlatformAuthService:
         target_email = db_user.email
         cleaned_reason = (reason or "User requested permanent self-deletion").strip()
 
-        # Find companies where this user is a member; delete orphaned companies if no members remain
         member_company_ids = (
             await db.execute(
                 select(CompanyMember.company_id).where(CompanyMember.user_id == target_id)

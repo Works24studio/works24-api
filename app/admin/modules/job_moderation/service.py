@@ -127,6 +127,8 @@ class AdminJobModerationService:
 
         now = datetime.now(timezone.utc)
         notes = payload.moderation_notes.strip() if payload.moderation_notes else None
+        note_display = notes or "Please review and update your job details."
+        portal_jobs_url = f"{settings.EMPLOYER_PORTAL_URL.rstrip('/')}/employer/jobs"
 
         if payload.decision == "APPROVE_AND_ACTIVATE":
             if job.status == "DRAFT":
@@ -146,10 +148,16 @@ class AdminJobModerationService:
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
                 f"<p>Your job listing <strong>{job.job_title}</strong> has been approved and is now <strong>PUBLISHED</strong> for candidates.</p>"
-                f"<p><a href='{settings.EMPLOYER_PORTAL_URL}/employer/jobs'>Manage Job &amp; Applicants</a></p>"
+                f"<p><a href='{portal_jobs_url}'>Manage Job &amp; Applicants</a></p>"
             )
 
         elif payload.decision == "REJECT":
+            if job.status == "DRAFT":
+                raise Works24Exception(
+                    message="Cannot reject a private draft job.",
+                    status_code=400,
+                    code="CANNOT_REJECT_DRAFT",
+                )
             job.status = "REJECTED"
             job.moderation_notes = notes
             job.reviewed_by_admin_id = admin_user.id
@@ -159,8 +167,9 @@ class AdminJobModerationService:
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
                 f"<p>Your job listing <strong>{job.job_title}</strong> wasn't approved for publishing yet.</p>"
-                f"<p><strong>Review note:</strong> {notes}</p>"
-                f"<p><a href='{settings.EMPLOYER_PORTAL_URL}/employer/jobs'>Edit &amp; Resubmit</a></p>"
+                f"<p><strong>Review note:</strong> {note_display}</p>"
+                "<p>Your job posting credit for this listing is preserved—you will not be charged again when you edit and resubmit.</p>"
+                f"<p><a href='{portal_jobs_url}'>Edit &amp; Resubmit</a></p>"
             )
 
         elif payload.decision == "SUSPEND":
@@ -173,7 +182,7 @@ class AdminJobModerationService:
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
                 f"<p>Your listing <strong>{job.job_title}</strong> has been temporarily <strong>SUSPENDED</strong> from public discovery.</p>"
-                f"<p><strong>Reason:</strong> {notes}</p>"
+                f"<p><strong>Reason:</strong> {note_display}</p>"
             )
 
         elif payload.decision == "CLOSE":
@@ -186,7 +195,7 @@ class AdminJobModerationService:
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
                 f"<p>The listing <strong>{job.job_title}</strong> has been marked as <strong>CLOSED</strong>.</p>"
-                f"<p><strong>Note:</strong> {notes}</p>"
+                f"<p><strong>Note:</strong> {note_display}</p>"
             )
 
         else:  # REOPEN_REVIEW
