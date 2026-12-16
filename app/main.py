@@ -49,6 +49,12 @@ app.add_middleware(
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=[
+        "Content-Disposition",
+        "X-CV-Generations-Used",
+        "X-CV-Generations-Limit",
+        "X-CV-Generations-Remaining",
+    ],
 )
 
 app.include_router(admin_router, prefix=settings.API_V1_PREFIX)
