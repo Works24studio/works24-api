@@ -12,6 +12,7 @@ from app.platform.modules.engagement.router import router as engagement_router
 from app.platform.modules.reports.router import router as platform_reports_router
 from app.platform.modules.billing.router import router as platform_billing_router
 from app.platform.modules.cv_builder.router import router as cv_builder_router
+from app.platform.modules.coins.router import router as coins_router
 
 platform_router = APIRouter(prefix="/platform")
 platform_router.include_router(platform_auth_router)
@@ -27,3 +28,4 @@ platform_router.include_router(engagement_router)
 platform_router.include_router(platform_reports_router)
 platform_router.include_router(platform_billing_router)
 platform_router.include_router(cv_builder_router)
+platform_router.include_router(coins_router)

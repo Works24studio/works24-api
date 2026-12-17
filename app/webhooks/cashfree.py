@@ -10,6 +10,7 @@ from app.core.redis import cache_delete
 from app.platform.modules.billing.cashfree_client import verify_cashfree_webhook_signature
 from app.platform.modules.billing.service import PlatformBillingService
 from app.shared.models.billing import BillingPayment
+from app.shared.models.cv_builder import CoinPackOrder
 
 router = APIRouter(prefix="/webhooks", tags=["Payment Webhooks"])
 
@@ -23,7 +24,6 @@ async def handle_cashfree_webhook(
 ):
     raw_body = await request.body()
 
-    # Allow Cashfree dashboard connectivity test probe (empty body or test_object)
     if not raw_body.strip():
         return {"received": True, "test": True}
 
@@ -36,7 +36,6 @@ async def handle_cashfree_webhook(
     if payload.get("type") == "WEBHOOK" or "test_object" in data:
         return {"received": True, "test": True}
 
-    # Strict HMAC-SHA256 verification for all live payment & refund events
     if not verify_cashfree_webhook_signature(raw_body, x_webhook_timestamp, x_webhook_signature):
         raise PermissionDeniedError("Invalid Cashfree webhook signature.")
 
@@ -49,7 +48,43 @@ async def handle_cashfree_webhook(
     if not order_id:
         return {"received": True}
 
-    if event_type == "PAYMENT_SUCCESS_WEBHOOK" or str(payment_data.get("payment_status") or "").upper() == "SUCCESS":
+    # --- Route 1: Works24 Candidate Coin Pack Orders (COIN_*) ---
+    if order_id.startswith("COIN_"):
+        from app.platform.modules.coins.service import CoinsService
+
+        if (
+            event_type == "PAYMENT_SUCCESS_WEBHOOK"
+            or str(payment_data.get("payment_status") or "").upper() == "SUCCESS"
+        ):
+            cf_payment_id = str(payment_data.get("cf_payment_id") or "")
+            await CoinsService.finalize_paid_coin_order(
+                db=db,
+                cashfree_order_id=order_id,
+                cashfree_payment_id=cf_payment_id or None,
+                gateway_payload=payload,
+            )
+        elif event_type in ("PAYMENT_FAILED_WEBHOOK", "PAYMENT_USER_DROPPED_WEBHOOK"):
+            coin_order = (
+                await db.execute(
+                    select(CoinPackOrder)
+                    .where(CoinPackOrder.cashfree_order_id == order_id)
+                    .with_for_update()
+                )
+            ).scalar_one_or_none()
+            if coin_order and coin_order.payment_status == "CREATED":
+                coin_order.payment_status = "FAILED"
+                coin_order.failure_reason = str(
+                    payment_data.get("payment_message") or event_type
+                )[:255]
+                coin_order.gateway_payload_json = payload
+                await db.commit()
+        return {"received": True, "order_id": order_id, "scope": "COINS"}
+
+    # --- Route 2: Employer Billing & Subscription Orders ---
+    if (
+        event_type == "PAYMENT_SUCCESS_WEBHOOK"
+        or str(payment_data.get("payment_status") or "").upper() == "SUCCESS"
+    ):
         cf_payment_id = str(payment_data.get("cf_payment_id") or "")
         await PlatformBillingService.finalize_paid_order(
             db=db,

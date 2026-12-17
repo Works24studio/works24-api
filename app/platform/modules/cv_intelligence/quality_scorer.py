@@ -7,7 +7,24 @@ UNPROFESSIONAL_EMAIL_TOKENS = (
     "ninja", "devil", "angel", "lover", "boy", "girl", "swag", "crazy", "boss",
 )
 
-GENERIC_FILENAMES = {"resume", "cv", "document", "document1", "untitled", "new", "final", "myresume", "mycv"}
+GENERIC_FILENAMES = {
+    "resume", "cv", "document", "document1", "untitled", "new", "final", "myresume", "mycv",
+}
+
+CONCRETE_EVIDENCE_PATTERNS = re.compile(
+    r"\b(?:introduced|implemented|resolved|established|standardized|launched|created|built|"
+    r"redesigned|automated|streamlined|overhauled|trained|mentored|audited|reconciled|"
+    r"checklist|sop|playbook|process|workflow|escalation|recurring|template|guideline|"
+    r"compliance|protocol|turnaround|bottleneck|backlog|handover|onboarded)\b",
+    re.IGNORECASE,
+)
+
+VAGUE_PHRASE_PATTERNS = re.compile(
+    r"\b(?:hardworking|team player|self[- ]motivated|results[- ]driven|go[- ]getter|"
+    r"dynamic professional|responsible for various|duties included|assisted with various|"
+    r"worked on multiple|synergy|detail[- ]oriented)\b",
+    re.IGNORECASE,
+)
 
 
 def _check_item(
@@ -86,9 +103,10 @@ def _generate_bullet_rewrites(parsed_cv: dict, target_role: str | None) -> list[
     """
     if parsed_cv.get("llm_bullet_rewrites"):
         normalized_llm = []
-        for item in parsed_cv["llm_bullet_rewrites"]:
+        for idx, item in enumerate(parsed_cv["llm_bullet_rewrites"]):
             normalized_llm.append(
                 {
+                    "item_number": idx + 1,
                     "original_bullet": item.get("original_bullet", ""),
                     "mistake_identified": item.get("mistake_identified") or item.get("reason", ""),
                     "improved_bullet": item.get("improved_bullet", ""),
@@ -110,29 +128,41 @@ def _generate_bullet_rewrites(parsed_cv: dict, target_role: str | None) -> list[
         low = cleaned.lower()
         words = cleaned.split()
         first_word = words[0].strip(".,;:()") if words else ""
-        has_metric = bool(METRIC_REGEX.search(cleaned))
         domain_tail, domain_gap = _infer_domain_outcome_suggestion(cleaned)
 
-        # Diagnose the exact mistake in this specific line and close it cleanly
         if low.startswith("responsible for "):
             core = cleaned[16:].strip()
             core_cap = core[0].upper() + core[1:] if core else core
-            mistake = f"Passive opener ('Responsible for') lists a duty rather than ownership; {domain_gap[0].lower() + domain_gap[1:]}"
+            mistake = (
+                f"Passive opener ('Responsible for') lists a duty rather than ownership; "
+                f"{domain_gap[0].lower() + domain_gap[1:]}"
+            )
             improved = f"Spearheaded {core}, {domain_tail}"
-            reason = f"Replaced passive 'Responsible for' with 'Spearheaded' and closed the outcome gap on '{core_cap[:45]}...'."
-        elif low.startswith(("worked on ", "helped with ", "assisted with ", "involved in ", "participated in ", "was part of ")):
+            reason = (
+                f"Replaced passive 'Responsible for' with 'Spearheaded' and closed the outcome gap "
+                f"on '{core_cap[:45]}...'."
+            )
+        elif low.startswith(
+            ("worked on ", "helped with ", "assisted with ", "involved in ", "participated in ", "was part of ")
+        ):
             core = re.sub(
                 r"^(?:worked on|helped with|assisted with|involved in|participated in|was part of)\s+",
                 "",
                 cleaned,
                 flags=re.IGNORECASE,
             ).strip()
-            mistake = f"Weak contributor phrasing ('{first_word}...') hides your direct ownership; {domain_gap[0].lower() + domain_gap[1:]}"
+            mistake = (
+                f"Weak contributor phrasing ('{first_word}...') hides your direct ownership; "
+                f"{domain_gap[0].lower() + domain_gap[1:]}"
+            )
             improved = f"Executed {core}{role_suffix}, {domain_tail}"
             reason = "Converted passive team participation into direct execution with a clear, measurable result."
         elif low.startswith("handled "):
             core = cleaned[8:].strip()
-            mistake = f"Vague verb ('Handled') does not show how you improved '{core[:40]}'; {domain_gap[0].lower() + domain_gap[1:]}"
+            mistake = (
+                f"Vague verb ('Handled') does not show how you improved '{core[:40]}'; "
+                f"{domain_gap[0].lower() + domain_gap[1:]}"
+            )
             improved = f"Streamlined {core}, {domain_tail}"
             reason = "Upgraded 'Handled' to 'Streamlined' and paired your specific task with a concrete outcome."
         elif len(words) < 7:
@@ -141,7 +171,10 @@ def _generate_bullet_rewrites(parsed_cv: dict, target_role: str | None) -> list[
             reason = "Expanded a fragmented phrase into a complete, recruiter-scannable achievement statement."
         elif len(words) > 34:
             trimmed = " ".join(words[:22]).rstrip(",;")
-            mistake = f"Overly dense line ({len(words)} words): recruiters scan 1–2 line bullets; long blocks bury your key impact."
+            mistake = (
+                f"Overly dense line ({len(words)} words): recruiters scan 1–2 line bullets; "
+                "long blocks bury your key impact."
+            )
             improved = f"{trimmed}, {domain_tail}"
             reason = "Tightened word count for rapid recruiter scanning while keeping the measurable takeaway crisp."
         elif first_word.lower() not in ACTION_VERBS:
@@ -181,8 +214,12 @@ def score_cv_quality(
     target_job_context: dict | None = None,
 ) -> dict:
     """
-    Universal Works24 Pulse — 7-Pillar, 26-Parameter Resume Intelligence Engine (100 Pts -> 0-10 Scale).
-    Designed for all professions and career stages.
+    Proposed Works24 CV Quality Score (5 Categories · 100 Points -> 0.0-10.0 Scale):
+      1. Evidence of work:               35 pts (numerical + concrete non-numerical outcomes)
+      2. Experience, projects & skills:  25 pts (internships/projects/volunteering for freshers)
+      3. Clarity and readability:        20 pts (scannable sections, concise bullets, consistent dates)
+      4. Essential information:          10 pts (name, usable contact, experience/education context)
+      5. File readability:               10 pts (clean text extraction & section ordering)
     """
     profile_context = profile_context or {}
     target_job_context = target_job_context or {}
@@ -195,9 +232,10 @@ def score_cv_quality(
             "max_score": 10.0,
             "ats_parse_rate": 0,
             "detected_persona": "UNREADABLE",
-            "peer_benchmark": "Upload a selectable-text PDF or DOCX to unlock peer benchmarking.",
+            "peer_benchmark": "Upload a text-selectable PDF or DOCX to score your CV.",
             "is_readable": False,
-            "headline_feedback": "We couldn't extract text from this file—it looks like a scanned image. Please upload a text-based PDF or DOCX.",
+            "headline_feedback": "We couldn’t read enough of your CV to score it",
+            "raw_text_preview": parsed_cv.get("raw_text_preview") or "",
             "breakdown": {
                 "completeness": {"score": 0.0, "max": 3.0, "status": "UNREADABLE"},
                 "clarity_and_structure": {"score": 0.0, "max": 3.0, "status": "UNREADABLE"},
@@ -207,7 +245,7 @@ def score_cv_quality(
             "pillars": [],
             "bullet_rewrites": [],
             "improvement_tips": [
-                "Export your resume directly from Word, Google Docs, or Canva as a text-selectable PDF or DOCX."
+                "Preview the extracted text below. Export your CV from Word, Google Docs, or Design Your CV as a text-selectable PDF or DOCX."
             ],
             "strengths": [],
         }
@@ -216,369 +254,298 @@ def score_cv_quality(
     persona = _detect_persona(parsed_cv, experience_mode, total_exp_months)
     sections = parsed_cv.get("sections_present", {})
     section_order = parsed_cv.get("section_order", [])
+    bullets = parsed_cv.get("bullet_lines", [])
+    total_b = parsed_cv.get("bullet_count", len(bullets))
+    raw_preview = parsed_cv.get("raw_text_preview") or ""
+    raw_preview_low = raw_preview.lower()
+
     skills_canon = {
         normalize_skill_tag(s).lower(): normalize_skill_tag(s)
         for s in parsed_cv.get("extracted_skills", [])
         if normalize_skill_tag(s)
     }
+    target_title = target_job_context.get("title") or (profile_context.get("preferred_job_roles") or [None])[0]
 
     # =========================================================================
-    # PILLAR 1: ATS ESSENTIALS (20 Points across 6 checks)
+    # CATEGORY 1: EVIDENCE OF WORK (35 Points)
+    # Accepts both numbers AND concrete non-numerical evidence
     # =========================================================================
-    p1_checks: list[dict] = []
+    metric_cnt = parsed_cv.get("quantified_metric_count", 0)
+    action_hits = parsed_cv.get("action_verb_bullet_count", 0)
+    non_num_evidence_hits = sum(1 for b in bullets if CONCRETE_EVIDENCE_PATTERNS.search(b))
+    ownership_hits = len(parsed_cv.get("leadership_hits", []))
 
-    byte_size = parsed_cv.get("byte_size", 0)
-    file_ext = (parsed_cv.get("file_ext") or "pdf").upper()
-    if file_ext in ("PDF", "DOCX") and 0 < byte_size <= 2 * 1024 * 1024:
-        p1_checks.append(_check_item("file_format_size", "File format & size", 3.0, 3.0, f"Clean {file_ext} file ({max(1, byte_size // 1024)} KB) — ideal for hiring system ingestion."))
+    # 1.1 Quantified & non-numerical outcomes (20 pts)
+    combined_outcomes = metric_cnt * 1.5 + non_num_evidence_hits * 1.0
+    if combined_outcomes >= 5:
+        out_score, out_find, out_tip = (
+            20.0,
+            f"Strong evidence of work: {metric_cnt} quantified metric(s) and {non_num_evidence_hits} concrete operational outcome(s).",
+            None,
+        )
+    elif combined_outcomes >= 2.5:
+        out_score, out_find, out_tip = (
+            13.5,
+            f"Found {metric_cnt} quantified result(s) and {non_num_evidence_hits} concrete outcome statement(s).",
+            "Add 2 more specific outcomes—either numbers (%, count, revenue) or concrete improvements you introduced (e.g., checklists, SOPs, resolved escalations).",
+        )
+    elif combined_outcomes >= 1:
+        out_score, out_find, out_tip = (
+            7.5,
+            "Limited concrete evidence found across your work or project bullets.",
+            "Show what changed because of your work using the line-by-line suggestions below.",
+        )
     else:
-        p1_checks.append(_check_item("file_format_size", "File format & size", 2.0, 3.0, f"{file_ext} file is valid ({max(1, byte_size // 1024)} KB), though keeping it under 2 MB ensures instant parsing.", "Compress embedded graphics to keep your resume under 2 MB."))
+        out_score, out_find, out_tip = (
+            2.0,
+            "No measurable or concrete non-numerical outcomes detected.",
+            "Replace duty statements with specific actions and results (numbers or concrete improvements introduced).",
+        )
 
-    tables = parsed_cv.get("table_count", 0)
-    pages = parsed_cv.get("page_count", 1)
-    if tables <= 1 and pages <= 2:
-        p1_checks.append(_check_item("ats_design", "ATS-friendly design", 4.0, 4.0, f"Single-flow layout across {pages} page(s) with zero complex table traps."))
-    elif tables <= 3 and pages <= 3:
-        p1_checks.append(_check_item("ats_design", "ATS-friendly design", 2.5, 4.0, f"Detected {tables} table block(s) across {pages} page(s).", "Replace multi-column layout tables with standard section headings so screening systems read lines in exact order."))
+    # 1.2 Specific actions & ownership (15 pts)
+    av_ratio = (action_hits / max(1, total_b)) if total_b > 0 else 0.0
+    if av_ratio >= 0.6 and (total_b >= 3 or ownership_hits >= 1):
+        act_score, act_find, act_tip = (
+            15.0,
+            f"{action_hits} of {total_b} bullets open with strong action verbs showing clear ownership.",
+            None,
+        )
+    elif action_hits >= 2 or ownership_hits >= 1:
+        act_score, act_find, act_tip = (
+            10.0,
+            f"{action_hits} of {total_b} bullets show strong action ownership.",
+            "Start bullets with clear ownership verbs (e.g., Resolved, Introduced, Managed, Delivered) instead of 'Responsible for' or 'Helped with'.",
+        )
     else:
-        p1_checks.append(_check_item("ats_design", "ATS-friendly design", 1.0, 4.0, f"Heavy table usage ({tables} tables) or excessive length ({pages} pages).", "Simplify into a clean 1–2 page single-column layout."))
+        act_score, act_find, act_tip = (
+            4.5,
+            "Bullets rely mostly on passive or duty-based phrasing.",
+            "Rewrite bullets to clearly state what you personally owned and delivered.",
+        )
 
-    emails = parsed_cv.get("emails", [])
-    if not emails:
-        p1_checks.append(_check_item("professional_email", "Professional email address", 0.0, 3.0, "No email address detected in your CV.", "Add a standard firstname.lastname@ email address at the top of your resume."))
-    else:
-        primary_email = emails[0].lower()
-        local_part = primary_email.split("@")[0]
-        digits_in_local = sum(c.isdigit() for c in local_part)
-        if any(tok in local_part for tok in UNPROFESSIONAL_EMAIL_TOKENS) or digits_in_local >= 5:
-            p1_checks.append(_check_item("professional_email", "Professional email address", 1.5, 3.0, f"'{emails[0]}' contains informal words or heavy digits.", "Use a clean name-based email (e.g., firstname.lastname@email.com) for recruiter outreach."))
+    p1_checks = [
+        _check_item("evidence_outcomes", "Outcomes & concrete evidence", out_score, 20.0, out_find, out_tip),
+        _check_item("evidence_ownership", "Specific actions & ownership", act_score, 15.0, act_find, act_tip),
+    ]
+
+    # =========================================================================
+    # CATEGORY 2: EXPERIENCE, PROJECTS, AND SKILLS (25 Points)
+    # Evaluates internships, projects, volunteering, or practical training for freshers
+    # =========================================================================
+    has_exp = sections.get("experience", False) or len(parsed_cv.get("experiences", [])) > 0
+    has_proj_or_intern = sections.get("internships_projects", False) or any(
+        w in raw_preview_low for w in ("internship", "project", "volunteer", "volunteering", "training", "capstone")
+    )
+
+    if persona == "FRESHER_GRADUATE":
+        if has_proj_or_intern or has_exp:
+            exp_score, exp_find, exp_tip = (
+                15.0,
+                "Includes practical experience (internships, projects, volunteering, or training).",
+                None,
+            )
         else:
-            p1_checks.append(_check_item("professional_email", "Professional email address", 3.0, 3.0, f"'{emails[0]}' looks clean and recruiter-ready."))
-
-    trapped = parsed_cv.get("links_trapped_in_header", False)
-    has_social = bool(parsed_cv.get("linkedin_urls") or parsed_cv.get("portfolio_urls"))
-    if trapped:
-        p1_checks.append(_check_item("header_links", "Header links compliance", 1.0, 3.0, "Contact info appears inside a DOCX header/footer block, which some screening systems skip.", "Move your email, phone, and LinkedIn URL into the main top body of page 1."))
-    elif has_social:
-        p1_checks.append(_check_item("header_links", "Header links compliance", 3.0, 3.0, "Contact details and professional profile links are cleanly placed in the main body."))
+            exp_score, exp_find, exp_tip = (
+                5.0,
+                "No internships, projects, volunteering, or practical training detected.",
+                "Add internships, academic/personal projects, volunteering, or practical training to show how you apply your skills.",
+            )
     else:
-        p1_checks.append(_check_item("header_links", "Header links compliance", 2.0, 3.0, "Primary contact details are readable, though no LinkedIn or portfolio link was found.", "Include a clickable linkedin.com/in/your-name link in your contact header."))
+        if has_exp and has_proj_or_intern:
+            exp_score, exp_find, exp_tip = (
+                15.0,
+                "Clear work experience complemented by projects or training.",
+                None,
+            )
+        elif has_exp:
+            exp_score, exp_find, exp_tip = (
+                13.0,
+                "Clear work experience section detected.",
+                None,
+            )
+        elif has_proj_or_intern:
+            exp_score, exp_find, exp_tip = (
+                9.5,
+                "Found projects/internships but no dedicated Work Experience section.",
+                "Add your roles under a clearly labeled Experience section with dates.",
+            )
+        else:
+            exp_score, exp_find, exp_tip = (
+                4.0,
+                "No structured experience or project descriptions detected.",
+                "Add clear descriptions of what you did in your roles, internships, or projects.",
+            )
 
-    raw_fname = (parsed_cv.get("filename") or "").strip()
-    stem = raw_fname.rsplit(".", 1)[0].lower() if "." in raw_fname else raw_fname.lower()
-    clean_stem = re.sub(r"[\s_\-()0-9]+", "", stem)
-    if not raw_fname or clean_stem in GENERIC_FILENAMES or len(clean_stem) < 4:
-        p1_checks.append(_check_item("resume_filename", "Resume file name", 1.0, 3.0, f"File name '{raw_fname or 'resume.pdf'}' is generic and easy for hiring teams to misplace.", "Rename your file to FirstName_LastName_Role_Resume.pdf before uploading."))
+    evidenced_skills = [sk for sk in skills_canon.values() if sk.lower() in raw_preview_low]
+    if len(skills_canon) >= 5 and len(evidenced_skills) >= 2:
+        sk_score, sk_find, sk_tip = (
+            10.0,
+            f"Found {len(skills_canon)} skills, with {len(evidenced_skills)} reinforced inside your work/project descriptions.",
+            None,
+        )
+    elif len(skills_canon) >= 3:
+        sk_score, sk_find, sk_tip = (
+            7.0,
+            f"Found {len(skills_canon)} listed skills.",
+            "Weave your top skills directly into your experience or project bullets to show how you applied them.",
+        )
     else:
-        p1_checks.append(_check_item("resume_filename", "Resume file name", 3.0, 3.0, f"Descriptive file name '{raw_fname}' identifies you immediately in recruiter downloads."))
+        sk_score, sk_find, sk_tip = (
+            3.0,
+            "Very few structured skills detected.",
+            "Add 6–10 role-relevant skills and show where you used them.",
+        )
+
+    p2_checks = [
+        _check_item("exp_projects_depth", "Experience & projects context", exp_score, 15.0, exp_find, exp_tip),
+        _check_item("applied_skills", "Applied skills & evidence", sk_score, 10.0, sk_find, sk_tip),
+    ]
+
+    # =========================================================================
+    # CATEGORY 3: CLARITY AND READABILITY (20 Points)
+    # Easy-to-scan sections, concise bullets, consistent dates, no vague fluff
+    # =========================================================================
+    ideal_b = parsed_cv.get("ideal_length_bullet_count", 0)
+    if total_b >= 4 and (ideal_b / max(1, total_b)) >= 0.6:
+        bul_score, bul_find, bul_tip = (
+            7.0,
+            f"{ideal_b} of {total_b} bullets are concise and easy to scan (10–28 words).",
+            None,
+        )
+    elif total_b >= 2:
+        bul_score, bul_find, bul_tip = (
+            4.5,
+            f"{ideal_b} of {total_b} bullets hit the ideal scannable length.",
+            "Trim long paragraphs into crisp 1–2 line bullets for faster recruiter scanning.",
+        )
+    else:
+        bul_score, bul_find, bul_tip = (
+            2.0,
+            "Few structured bullet points found.",
+            "Convert paragraph blocks into short, scannable bullet points.",
+        )
 
     my_cnt = parsed_cv.get("month_year_date_count", 0)
     num_cnt = parsed_cv.get("numeric_date_count", 0)
     yr_only_cnt = parsed_cv.get("year_only_range_count", 0)
     styles_used = sum(1 for c in (my_cnt, num_cnt, yr_only_cnt) if c > 0)
     if styles_used == 1 and (my_cnt >= 2 or num_cnt >= 2):
-        p1_checks.append(_check_item("dates_links_consistency", "Dates & links consistency", 4.0, 4.0, "Uniform Month + Year date formatting across your entire timeline."))
-    elif styles_used >= 2:
-        p1_checks.append(_check_item("dates_links_consistency", "Dates & links consistency", 2.0, 4.0, "Mixed date formats detected (e.g., mixing 'Aug 2023', '08/2023', and year-only ranges).", "Standardize every date range to 'MMM YYYY – MMM YYYY' (e.g., Aug 2023 – Present)."))
-    else:
-        p1_checks.append(_check_item("dates_links_consistency", "Dates & links consistency", 1.5, 4.0, "Limited or year-only dates detected across roles and education.", "Add both Month and Year to every experience and internship entry."))
-
-    # =========================================================================
-    # PILLAR 2: RESUME SECTIONS (15 Points across 3 checks)
-    # =========================================================================
-    p2_checks: list[dict] = []
-
-    has_exp_track = sections.get("experience", False) or (
-        persona == "FRESHER_GRADUATE" and sections.get("internships_projects", False)
-    )
-    has_edu = sections.get("education", False)
-    has_skills = sections.get("skills", False) or len(skills_canon) >= 3
-    has_summary = sections.get("summary", False)
-    essential_hits = sum([has_exp_track, has_edu, has_skills, has_summary])
-    p2_checks.append(
-        _check_item(
-            "essential_sections",
-            "Essential sections",
-            round((essential_hits / 4.0) * 5.0, 2),
-            5.0,
-            f"Detected {essential_hits} of 4 core sections ({'Summary, ' if has_summary else ''}{'Experience/Projects, ' if has_exp_track else ''}{'Skills, ' if has_skills else ''}{'Education' if has_edu else ''}).".rstrip(", "),
-            None if essential_hits == 4 else "Include clear headings for Summary, Experience (or Internships/Projects), Key Skills, and Education.",
+        date_score, date_find, date_tip = (
+            6.0,
+            "Consistent Month + Year date formatting across your timeline.",
+            None,
         )
-    )
-
-    has_name = bool(parsed_cv.get("detected_name"))
-    has_phone = bool(parsed_cv.get("phones"))
-    contact_hits = sum([has_name, bool(emails), has_phone, has_social])
-    p2_checks.append(
-        _check_item(
-            "contact_info",
-            "Contact information",
-            round((contact_hits / 4.0) * 5.0, 2),
-            5.0,
-            f"Found {contact_hits} of 4 key contact identifiers (Name, Email, Phone, LinkedIn/Portfolio).",
-            None if contact_hits >= 3 else "Ensure your Full Name, Email, Mobile Number, and LinkedIn profile URL are clearly visible at the top.",
+    elif parsed_cv.get("date_ranges"):
+        date_score, date_find, date_tip = (
+            3.5,
+            "Dates detected, though formatting varies or uses year-only ranges.",
+            "Standardize every date range to 'MMM YYYY – MMM YYYY' (e.g., Aug 2023 – Present).",
         )
-    )
-
-    order_score = 5.0
-    order_note = "Sections follow recruiter eye-tracking best practices."
-    order_tip = None
-    if persona == "FRESHER_GRADUATE":
-        if "education" in section_order and "experience" in section_order and section_order.index("education") > section_order.index("experience") + 1:
-            order_score = 3.5
-            order_note = "Education appears low on the page for a fresher profile."
-            order_tip = "Place Education and Internships/Projects near the top right below your Career Objective."
     else:
-        if "education" in section_order and "experience" in section_order and section_order.index("education") < section_order.index("experience"):
-            order_score = 3.0
-            order_note = "Education is placed above Work Experience."
-            order_tip = "For experienced professionals, lead with Summary -> Work Experience -> Key Skills -> Education."
-    p2_checks.append(_check_item("section_order", "Section order", order_score, 5.0, order_note, order_tip))
-
-    # =========================================================================
-    # PILLAR 3: CONTENT & IMPACT (25 Points across 5 checks)
-    # =========================================================================
-    p3_checks: list[dict] = []
-
-    parse_rate = parsed_cv.get("ats_parse_rate", 85)
-    p3_checks.append(
-        _check_item(
-            "ats_parse_rate",
-            "ATS parse rate",
-            round((parse_rate / 100.0) * 5.0, 2),
-            5.0,
-            f"{parse_rate}% of your resume fields parsed cleanly into structured screening data.",
-            None if parse_rate >= 85 else "Use standard section labels and plain-text bullets to boost your readability rate above 90%.",
+        date_score, date_find, date_tip = (
+            1.5,
+            "Few or no date ranges detected.",
+            "Add clear start and end dates to each role, internship, and qualification.",
         )
-    )
-
-    metric_cnt = parsed_cv.get("quantified_metric_count", 0)
-    if metric_cnt >= 4:
-        q_score, q_find, q_tip = 7.0, f"Strong impact density: {metric_cnt} quantified metrics/KPIs detected.", None
-    elif metric_cnt >= 2:
-        q_score, q_find, q_tip = 4.5, f"Found {metric_cnt} quantified achievement(s)—adding 2 more will significantly boost recruiter callbacks.", "Review the line-by-line rewrite suggestions below to add numbers, %, or volume/time impact to unquantified bullets."
-    elif metric_cnt == 1:
-        q_score, q_find, q_tip = 2.5, "Only 1 quantified metric found across your bullets.", "Quantify outcomes using percentages, team sizes, client/patient counts, or turnaround improvements."
-    else:
-        q_score, q_find, q_tip = 0.5, "No quantified numbers or KPIs detected in your bullets.", "Add measurable outcomes to at least 3 bullets using the tailored rewrite suggestions below."
-    p3_checks.append(_check_item("quantifying_impact", "Quantifying impact & tailored rewrites", q_score, 7.0, q_find, q_tip))
 
     repeated = parsed_cv.get("repeated_starters", {})
-    if not repeated:
-        p3_checks.append(_check_item("repetition", "Repetition of words & phrases", 4.0, 4.0, "Strong vocabulary variety—no repetitive bullet openers detected."))
-    else:
-        rep_words = ", ".join(f"'{k}' ({v}x)" for k, v in list(repeated.items())[:3])
-        p3_checks.append(_check_item("repetition", "Repetition of words & phrases", 2.0, 4.0, f"Repeated opening verbs detected: {rep_words}.", "Vary your opening action verbs across bullets (e.g., Coordinated, Streamlined, Spearheaded, Delivered)."))
-
+    vague_hits = VAGUE_PHRASE_PATTERNS.findall(raw_preview)
     typos = parsed_cv.get("typos_found", [])
-    if not typos:
-        p3_checks.append(_check_item("spelling_grammar", "Spelling & grammar", 5.0, 5.0, "Zero common spelling errors detected."))
-    else:
-        p3_checks.append(_check_item("spelling_grammar", "Spelling & grammar", 2.0, 5.0, f"Potential typo(s) flagged: {', '.join(typos[:3])}.", "Correct spelling issues before submitting applications."))
+    clarity_deduction = (2.0 if repeated else 0.0) + (1.5 if len(vague_hits) >= 2 else 0.0) + (2.0 if typos else 0.0)
+    wording_score = max(1.0, round(7.0 - clarity_deduction, 2))
+    wording_issues = []
+    if repeated:
+        wording_issues.append(f"repeated openers ({', '.join(list(repeated.keys())[:2])})")
+    if len(vague_hits) >= 2:
+        wording_issues.append("vague/buzzword phrases")
+    if typos:
+        wording_issues.append(f"possible typos ({', '.join(typos[:2])})")
 
-    total_b = parsed_cv.get("bullet_count", 0)
-    ideal_b = parsed_cv.get("ideal_length_bullet_count", 0)
-    if total_b >= 4 and (ideal_b / max(1, total_b)) >= 0.65:
-        p3_checks.append(_check_item("bullet_length", "Bullet length & consistency", 4.0, 4.0, f"{ideal_b} of {total_b} bullets hit the ideal 10–28 word scannable length."))
-    elif total_b >= 2:
-        p3_checks.append(_check_item("bullet_length", "Bullet length & consistency", 2.5, 4.0, f"{ideal_b} of {total_b} bullets are in the optimal 10–28 word range.", "Keep bullets crisp (1–2 lines) and split dense multi-sentence paragraphs."))
-    else:
-        p3_checks.append(_check_item("bullet_length", "Bullet length & consistency", 1.0, 4.0, "Very few structured bullet points found.", "Convert paragraph descriptions into concise 1–2 line bullet points."))
-
-    # =========================================================================
-    # PILLAR 4: ROLE TAILORING (15 Points across 4 checks)
-    # =========================================================================
-    p4_checks: list[dict] = []
-
-    target_skills_raw = target_job_context.get("target_skills") or profile_context.get("target_skills") or []
-    target_skills_canon = {
-        normalize_skill_tag(s).lower(): normalize_skill_tag(s)
-        for s in target_skills_raw
-        if normalize_skill_tag(s)
-    }
-
-    if target_skills_canon:
-        matched_sk = sorted(set(skills_canon.keys()) & set(target_skills_canon.keys()))
-        missing_sk = [target_skills_canon[k] for k in sorted(set(target_skills_canon.keys()) - set(skills_canon.keys()))]
-        ratio = len(matched_sk) / len(target_skills_canon)
-        hs_score = round(ratio * 5.0, 2)
-        hs_find = f"Matched {len(matched_sk)} of {len(target_skills_canon)} target domain skills."
-        hs_tip = f"Consider adding {', '.join(missing_sk[:4])} if you have hands-on experience with them." if missing_sk else None
-    else:
-        hs_score = 5.0 if len(skills_canon) >= 6 else (3.5 if len(skills_canon) >= 3 else 1.5)
-        hs_find = f"Extracted {len(skills_canon)} core domain skills from your CV."
-        hs_tip = None if len(skills_canon) >= 6 else "Add 6–10 role-relevant core skills in a dedicated Key Skills section."
-    p4_checks.append(_check_item("hard_skills_match", "Core skills match", hs_score, 5.0, hs_find, hs_tip))
-
-    soft_skills = parsed_cv.get("detected_soft_skills", [])
-    ss_score = 3.0 if len(soft_skills) >= 2 else (1.5 if len(soft_skills) == 1 else 0.5)
-    p4_checks.append(
+    p3_checks = [
+        _check_item("concise_bullets", "Easy-to-scan sections & concise bullets", bul_score, 7.0, bul_find, bul_tip),
+        _check_item("consistent_dates", "Consistent dates", date_score, 6.0, date_find, date_tip),
         _check_item(
-            "soft_skills_match",
-            "Soft skills & interpersonal cues",
-            ss_score,
-            3.0,
-            f"Detected contextual evidence of: {', '.join(soft_skills)}." if soft_skills else "Limited interpersonal/soft-skill evidence in experience bullets.",
-            None if len(soft_skills) >= 2 else "Demonstrate collaboration, problem-solving, or client/stakeholder communication inside your role bullets.",
-        )
-    )
-
-    av_hits = parsed_cv.get("action_verb_bullet_count", 0)
-    av_score = 4.0 if (total_b > 0 and av_hits / total_b >= 0.6) else (2.5 if av_hits >= 2 else 1.0)
-    p4_checks.append(
-        _check_item(
-            "action_verbs",
-            "Action verbs",
-            av_score,
-            4.0,
-            f"{av_hits} of {total_b} bullets open with strong action verbs.",
-            None if av_score == 4.0 else "Start every bullet with a high-impact verb (e.g., Coordinated, Delivered, Optimized, Closed, Resolved).",
-        )
-    )
-
-    target_title = target_job_context.get("title") or (profile_context.get("preferred_job_roles") or [None])[0]
-    raw_preview_low = (parsed_cv.get("raw_text_preview") or "").lower()
-    if target_title:
-        norm_t = normalize_title_name(target_title)
-        title_present = norm_t in raw_preview_low or any(w in raw_preview_low[:400] for w in norm_t.split() if len(w) > 3)
-        p4_checks.append(
-            _check_item(
-                "tailored_job_title",
-                "Tailored job title",
-                3.0 if title_present else 1.2,
-                3.0,
-                f"Resume aligns with target role '{target_title}'." if title_present else f"Target role '{target_title}' isn't prominent in your top headline/summary.",
-                None if title_present else f"Feature '{target_title}' in your top headline or 2-line summary to boost recruiter search ranking.",
-            )
-        )
-    else:
-        p4_checks.append(_check_item("tailored_job_title", "Tailored job title", 2.5 if has_summary else 1.5, 3.0, "Add preferred job roles in your Works24 profile to unlock exact title tailoring."))
-
-    # =========================================================================
-    # PILLAR 5: RECRUITER RED FLAGS & BENCHMARKING (10 Points across 4 checks)
-    # =========================================================================
-    p5_checks: list[dict] = []
-
-    cred_ok = bool(emails) and (len(parsed_cv.get("experiences", [])) > 0 or has_edu) and len(skills_canon) <= 35
-    p5_checks.append(
-        _check_item(
-            "resume_credibility",
-            "Resume credibility",
-            3.0 if cred_ok else 1.5,
-            3.0,
-            "Timeline, credentials, and skill density look balanced and credible." if cred_ok else "Excessive keyword list or incomplete timeline details may trigger recruiter skepticism.",
-            None if cred_ok else "Keep your skills list focused on your top 10–15 verifiable strengths.",
-        )
-    )
-
-    exps = parsed_cv.get("experiences", [])
-    short_stints = [
-        e for e in exps
-        if not e.get("is_current") and e.get("start_year") and e.get("end_year")
-        and ((e["end_year"] - e["start_year"]) * 12 + ((e.get("end_month") or 6) - (e.get("start_month") or 1))) < 6
+            "clear_wording",
+            "Clear wording (low repetition & fluff)",
+            wording_score,
+            7.0,
+            "Clear, direct wording with minimal repetition." if not wording_issues else f"Issues noted: {'; '.join(wording_issues)}.",
+            None if not wording_issues else "Replace repeated keywords and vague claims with specific, plain wording.",
+        ),
     ]
-    if len(short_stints) >= 2:
-        p5_checks.append(_check_item("interview_risk_signals", "Interview risk signals", 1.5, 3.0, f"Detected {len(short_stints)} short role stints (< 6 months).", "Label contract/internship/project roles explicitly so recruiters don't misread them as job-hopping."))
-    else:
-        p5_checks.append(_check_item("interview_risk_signals", "Interview risk signals", 3.0, 3.0, "No unexplained rapid job-hopping or timeline red flags detected."))
-
-    prelim_raw = sum(c["score"] for c in [*p1_checks, *p2_checks, *p3_checks, *p4_checks])
-    peer_pct = min(98, max(25, int(round((prelim_raw / 75.0) * 100))))
-    p5_checks.append(_check_item("peer_benchmarking", "Peer benchmarking", 2.0 if peer_pct >= 75 else 1.2, 2.0, f"Scores higher than ~{peer_pct}% of peers in the {persona.replace('_', ' ').title()} cohort."))
-
-    prof_li = (profile_context.get("linkedin_url") or "").strip().lower()
-    cv_lis = [u.lower() for u in parsed_cv.get("linkedin_urls", [])]
-    if cv_lis and prof_li and any(prof_li.rstrip("/").split("/")[-1] in u for u in cv_lis):
-        p5_checks.append(_check_item("linkedin_match", "LinkedIn profile match", 2.0, 2.0, "LinkedIn URL on your CV matches your Works24 profile."))
-    elif cv_lis or prof_li:
-        p5_checks.append(_check_item("linkedin_match", "LinkedIn profile match", 1.2, 2.0, "LinkedIn URL is present on one side only or differs slightly.", "Keep the exact same LinkedIn URL on both your CV and Works24 profile."))
-    else:
-        p5_checks.append(_check_item("linkedin_match", "LinkedIn profile match", 0.5, 2.0, "No LinkedIn profile URL linked yet.", "Add your LinkedIn URL to build recruiter trust."))
 
     # =========================================================================
-    # PILLAR 6: BIAS & DISCRIMINATION SHIELD (5 Points across 2 checks)
+    # CATEGORY 4: ESSENTIAL INFORMATION (10 Points)
+    # Name, usable contact method, and context for experience or education
     # =========================================================================
-    p6_checks: list[dict] = []
+    has_name = bool(parsed_cv.get("detected_name"))
+    emails = parsed_cv.get("emails", [])
+    phones = parsed_cv.get("phones", [])
+    has_contact = bool(emails or phones)
+    has_edu = sections.get("education", False) or len(parsed_cv.get("educations", [])) > 0
+    has_bg_context = has_exp or has_edu or has_proj_or_intern
 
-    bias_triggers = parsed_cv.get("bias_triggers", [])
-    if not bias_triggers:
-        p6_checks.append(_check_item("age_date_bias", "Age & personal bias shield", 3.0, 3.0, "Free of sensitive personal fields (DOB, marital status, religion) that can introduce unconscious bias."))
-    else:
-        p6_checks.append(_check_item("age_date_bias", "Age & personal bias shield", 1.0, 3.0, f"Detected personal disclosure(s): {', '.join(bias_triggers)}.", "Remove Date of Birth, Marital Status, Religion, and Parent Names from your CV to prevent unconscious screening bias."))
+    ess_score = (4.0 if has_name else 0.0) + (3.0 if has_contact else 0.0) + (3.0 if has_bg_context else 0.0)
+    missing_ess = []
+    if not has_name:
+        missing_ess.append("full name")
+    if not has_contact:
+        missing_ess.append("usable email or phone")
+    if not has_bg_context:
+        missing_ess.append("experience or education context")
 
-    sorted_exps = sorted([e for e in exps if e.get("start_year")], key=lambda x: x["start_year"] * 12 + (x.get("start_month") or 1))
-    has_large_gap = False
-    for i in range(1, len(sorted_exps)):
-        prev_end = (sorted_exps[i - 1].get("end_year") or sorted_exps[i - 1]["start_year"]) * 12 + (sorted_exps[i - 1].get("end_month") or 12)
-        curr_start = sorted_exps[i]["start_year"] * 12 + (sorted_exps[i].get("start_month") or 1)
-        if curr_start - prev_end > 8:
-            has_large_gap = True
-            break
-    p6_checks.append(
+    p4_checks = [
         _check_item(
-            "employment_gaps",
-            "Employment gaps",
-            1.0 if has_large_gap else 2.0,
-            2.0,
-            "Detected a gap of > 8 months between roles." if has_large_gap else "Continuous career timeline with no unexplained long gaps.",
-            "Briefly note any upskilling, certifications, consulting, or career break context so recruiters have clarity." if has_large_gap else None,
+            "essential_information",
+            "Name, usable contact & background context",
+            ess_score,
+            10.0,
+            "All essential identity, contact, and background details detected." if not missing_ess else f"Missing: {', '.join(missing_ess)}.",
+            None if not missing_ess else f"Add your {', '.join(missing_ess)} clearly at the top of your CV.",
         )
-    )
+    ]
 
     # =========================================================================
-    # PILLAR 7: SENIORITY & IMPACT SIGNALS (10 Points across 3 checks)
+    # CATEGORY 5: FILE READABILITY (10 Points)
+    # Text extraction in correct order & section association
     # =========================================================================
-    p7_checks: list[dict] = []
+    parse_rate = parsed_cv.get("ats_parse_rate", 85)
+    tables = parsed_cv.get("table_count", 0)
+    trapped = parsed_cv.get("links_trapped_in_header", False)
+    file_score = round((parse_rate / 100.0) * 10.0, 2)
+    if trapped:
+        file_score = max(0.0, round(file_score - 1.5, 2))
+    if tables > 3:
+        file_score = max(0.0, round(file_score - 1.5, 2))
 
-    prog_score = 4.0 if len(exps) >= 2 or persona == "FRESHER_GRADUATE" else 2.5
-    p7_checks.append(
-        _check_item(
-            "career_progression",
-            "Career progression",
-            prog_score,
-            4.0,
-            "Shows clear growth across projects/internships." if persona == "FRESHER_GRADUATE" else f"Demonstrates progression across {len(exps)} role(s).",
-            None if prog_score == 4.0 else "Highlight promotions, expanded scope, or increasing responsibility across roles.",
-        )
-    )
+    file_notes = []
+    if trapped:
+        file_notes.append("contact info inside header/footer")
+    if tables > 3:
+        file_notes.append(f"{tables} complex layout tables")
+    if len(section_order) < 2:
+        file_notes.append("unclear section headers")
 
-    body_low = (parsed_cv.get("raw_text_preview") or "").lower()
-    evidenced_skills = [sk for sk in skills_canon.values() if sk.lower() in body_low]
-    ev_ratio = (len(evidenced_skills) / len(skills_canon)) if skills_canon else 0.0
-    p7_checks.append(
+    p5_checks = [
         _check_item(
-            "skills_evidence",
-            "Skills evidence",
-            round(min(3.0, ev_ratio * 3.5), 2) if skills_canon else 1.0,
-            3.0,
-            f"{len(evidenced_skills)} of {len(skills_canon)} listed skills are backed by context in your resume." if skills_canon else "Add core skills and reference them inside your work/project bullets.",
-            None if ev_ratio >= 0.6 else "Weave your top skills directly into your experience/project bullets instead of only listing them in a Skills block.",
+            "file_readability",
+            "Text extraction & section association",
+            file_score,
+            10.0,
+            f"{parse_rate}% of document text extracted in readable order." if not file_notes else f"{parse_rate}% extracted; noted {', '.join(file_notes)}.",
+            None if file_score >= 8.0 else "Use a clean single-column layout with standard section headings and keep contact details in the main body.",
         )
-    )
-
-    lead_hits = parsed_cv.get("leadership_hits", [])
-    lead_score = 3.0 if len(lead_hits) >= 2 else (2.0 if len(lead_hits) == 1 or persona == "FRESHER_GRADUATE" else 1.0)
-    p7_checks.append(
-        _check_item(
-            "leadership_signals",
-            "Leadership signals",
-            lead_score,
-            3.0,
-            f"Detected leadership/ownership cues: {', '.join(lead_hits[:3])}." if lead_hits else "Add ownership or initiative signals (e.g., mentoring peers, leading an initiative, or coordinating stakeholders).",
-        )
-    )
+    ]
 
     # =========================================================================
-    # AGGREGATE 7 PILLARS -> 100-PT SCORE & 0.0-10.0 UNIFIED DISPLAY SCORE
+    # AGGREGATE 5 CATEGORIES -> 100-PT SCORE & 0.0-10.0 UNIFIED DISPLAY SCORE
     # =========================================================================
     pillars = [
-        {"pillar_id": "ats_essentials", "title": "ATS Essentials", "checks": p1_checks},
-        {"pillar_id": "resume_sections", "title": "Resume Sections", "checks": p2_checks},
-        {"pillar_id": "content_impact", "title": "Content & Impact", "checks": p3_checks},
-        {"pillar_id": "job_tailoring", "title": "Role Tailoring", "checks": p4_checks},
-        {"pillar_id": "recruiter_red_flags", "title": "Recruiter Red Flags", "checks": p5_checks},
-        {"pillar_id": "bias_shield", "title": "Bias & Discrimination Shield", "checks": p6_checks},
-        {"pillar_id": "seniority_leadership", "title": "Seniority & Impact", "checks": p7_checks},
+        {"pillar_id": "evidence_of_work", "title": "Evidence of work", "checks": p1_checks},
+        {"pillar_id": "experience_projects_skills", "title": "Experience, projects, and skills", "checks": p2_checks},
+        {"pillar_id": "clarity_readability", "title": "Clarity and readability", "checks": p3_checks},
+        {"pillar_id": "essential_information", "title": "Essential information", "checks": p4_checks},
+        {"pillar_id": "file_readability", "title": "File readability", "checks": p5_checks},
     ]
 
     raw_100 = 0.0
@@ -601,13 +568,13 @@ def score_cv_quality(
     overall_100 = min(100, max(0, int(round(raw_100))))
     quality_10 = round(overall_100 / 10.0, 1)
 
-    comp_3 = round(min(3.0, (pillars[1]["percentage"] / 100.0) * 3.0), 2)
-    clarity_3 = round(min(3.0, (pillars[0]["percentage"] / 100.0) * 3.0), 2)
-    ach_2 = round(min(2.0, ((pillars[2]["percentage"] + pillars[6]["percentage"]) / 200.0) * 2.0), 2)
-    dates_2 = round(min(2.0, ((p1_checks[5]["score"] / 4.0) * 1.2 + (pillars[5]["percentage"] / 100.0) * 0.8)), 2)
+    comp_3 = round(min(3.0, (ess_score / 10.0) * 3.0), 2)
+    clarity_3 = round(min(3.0, (pillars[2]["percentage"] / 100.0) * 3.0), 2)
+    ach_2 = round(min(2.0, (pillars[0]["percentage"] / 100.0) * 2.0), 2)
+    dates_2 = round(min(2.0, (file_score / 10.0) * 2.0), 2)
 
     bullet_rewrites = _generate_bullet_rewrites(parsed_cv, target_title)
-    primary_tip = all_tips[0] if all_tips else "Your resume is crisp, quantified, and ready for top recruiter shortlists."
+    primary_tip = all_tips[0] if all_tips else "Your CV is clear, well-evidenced, and easy to read."
 
     return {
         "total_score": quality_10,
@@ -616,9 +583,10 @@ def score_cv_quality(
         "max_score": 10.0,
         "ats_parse_rate": parse_rate,
         "detected_persona": persona,
-        "peer_benchmark": f"Outperforms ~{peer_pct}% of candidates in your cohort",
+        "peer_benchmark": f"Works24 CV Quality Score: {overall_100}/100",
         "is_readable": True,
-        "headline_feedback": f"Works24 Pulse: {overall_100}/100 ({quality_10}/10) · {primary_tip}",
+        "headline_feedback": f"Works24 CV Quality Score: {overall_100}/100 ({quality_10}/10) · {primary_tip}",
+        "raw_text_preview": raw_preview,
         "breakdown": {
             "completeness": {"score": comp_3, "max": 3.0},
             "clarity_and_structure": {"score": clarity_3, "max": 3.0},

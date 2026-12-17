@@ -1,33 +1,77 @@
-from fastapi import APIRouter, Depends
+from uuid import UUID
+from fastapi import APIRouter, Depends, status
 from fastapi.responses import Response
+from pydantic import BaseModel
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.database import get_db
-from app.platform.modules.cv_builder.schemas import (
-    CvBuilderDocumentSchema,
-    CvBuilderDraftSaveResponse,
-    CvBuilderStateResponse,
-)
+from app.platform.modules.cv_builder.schemas import CvBuilderDocumentSchema
 from app.platform.modules.cv_builder.service import CvBuilderService
 from app.shared.guards.platform_guard import require_candidate_permission
 from app.shared.models.user import User
 from app.shared.rbac.constants import PermissionCode
 
-router = APIRouter(prefix="/cv-builder", tags=["Candidate ATS CV Builder (Beta)"])
+router = APIRouter(prefix="/cv-builder", tags=["Design Your CV"])
 
 
-@router.get("/state", response_model=CvBuilderStateResponse)
-async def get_cv_builder_state(
+class CreateOtherPersonProfileRequest(BaseModel):
+    display_name: str
+    permission_confirmed: bool
+
+
+class CreateDocumentRequest(BaseModel):
+    person_profile_id: UUID
+    title: str = "Untitled CV"
+    template_key: str = "ats_classic"
+    source_document_id: UUID | None = None
+
+
+@router.get("/workspace", status_code=status.HTTP_200_OK)
+async def get_workspace(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(
         require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
     ),
 ):
-    return await CvBuilderService.get_state(db, current_user)
+    return await CvBuilderService.get_workspace(db, current_user)
+
+
+@router.post("/profiles", status_code=status.HTTP_201_CREATED)
+async def create_other_person_profile(
+    payload: CreateOtherPersonProfileRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
+    ),
+):
+    return await CvBuilderService.create_other_person_profile(
+        db=db,
+        user=current_user,
+        display_name=payload.display_name,
+        permission_confirmed=payload.permission_confirmed,
+    )
+
+
+@router.post("/documents", status_code=status.HTTP_201_CREATED)
+async def create_or_duplicate_document(
+    payload: CreateDocumentRequest,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
+    ),
+):
+    return await CvBuilderService.create_or_duplicate_document(
+        db=db,
+        user=current_user,
+        person_profile_id=payload.person_profile_id,
+        title=payload.title,
+        template_key=payload.template_key,
+        source_document_id=payload.source_document_id,
+    )
 
 
 @router.get("/prefill-from-profile", response_model=CvBuilderDocumentSchema)
-async def prefill_cv_from_profile(
+async def prefill_from_profile(
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(
         require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
@@ -36,36 +80,50 @@ async def prefill_cv_from_profile(
     return await CvBuilderService.prefill_from_profile(db, current_user)
 
 
-@router.put("/draft", response_model=CvBuilderDraftSaveResponse)
-async def save_cv_builder_draft(
+@router.post("/documents/{doc_id}/quality-check", status_code=status.HTTP_200_OK)
+async def check_draft_quality(
+    doc_id: UUID,
     payload: CvBuilderDocumentSchema,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(
         require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
     ),
 ):
-    return await CvBuilderService.save_draft(db, current_user, payload)
+    return await CvBuilderService.check_draft_quality(db, current_user, doc_id, payload)
 
 
-@router.post("/generate-pdf")
-async def generate_ats_cv_pdf(
+@router.get("/documents/{doc_id}/compare", status_code=status.HTTP_200_OK)
+async def compare_with_existing_cv(
+    doc_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
+    ),
+):
+    return await CvBuilderService.compare_with_existing_cv(db, current_user, doc_id)
+
+
+@router.post("/documents/{doc_id}/export-pdf")
+async def export_pdf(
+    doc_id: UUID,
     payload: CvBuilderDocumentSchema,
     db: AsyncSession = Depends(get_db),
     current_user: User = Depends(
         require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
     ),
 ):
-    pdf_bytes, filename, used, limit, remaining = (
-        await CvBuilderService.generate_ats_pdf(db, current_user, payload)
+    pdf_bytes, filename, balance_after, charged = (
+        await CvBuilderService.export_pdf_with_coin_gate(
+            db, current_user, doc_id, payload
+        )
     )
     return Response(
         content=pdf_bytes,
         media_type="application/pdf",
         headers={
             "Content-Disposition": f'attachment; filename="{filename}"',
-            "X-CV-Generations-Used": str(used),
-            "X-CV-Generations-Limit": str(limit),
-            "X-CV-Generations-Remaining": str(remaining),
+            "X-Coin-Balance": str(balance_after),
+            "X-Coin-Charged": "1" if charged else "0",
             "Cache-Control": "no-store",
         },
     )

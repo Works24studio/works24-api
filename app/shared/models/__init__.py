@@ -25,7 +25,14 @@ from app.shared.models.billing import (
     PromoCoupon,
     PromoCouponRedemption,
 )
-from app.shared.models.cv_builder import CandidateCvBuilderState
+from app.shared.models.cv_builder import (
+    CvPersonProfile,
+    CvDocument,
+    CandidateCoinWallet,
+    CandidateCoinTransaction,
+    CvPersonUnlock,
+    CoinPackOrder,
+)
 
 __all__ = [
     "Base",
@@ -62,5 +69,10 @@ __all__ = [
         "CompanyCreditWallet",
         "CompanyCreditLedger",
         "PromoCouponRedemption",
-        "CandidateCvBuilderState",
+        "CvPersonProfile",
+       "CvDocument" ,
+    "CandidateCoinWallet",
+    "CandidateCoinTransaction",
+    "CvPersonUnlock",
+    "CoinPackOrder",
 ]
