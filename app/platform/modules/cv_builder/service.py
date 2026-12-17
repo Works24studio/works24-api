@@ -34,6 +34,13 @@ MONTH_NAMES = [
 ]
 
 
+def _clamp(value: str | None, max_len: int) -> str | None:
+    if not value:
+        return None
+    cleaned = str(value).strip()
+    return cleaned[:max_len] if cleaned else None
+
+
 def _fmt_month_year(month: int | None, year: int | None) -> str | None:
     if not year:
         return None
@@ -42,11 +49,11 @@ def _fmt_month_year(month: int | None, year: int | None) -> str | None:
     return str(year)
 
 
-def _split_bullets(text: str | None) -> list[str]:
+def _split_bullets(text: str | None, limit: int = 10) -> list[str]:
     if not text:
         return []
     lines = [ln.strip().lstrip("•-* ").strip() for ln in text.splitlines()]
-    return [ln for ln in lines if ln][:10]
+    return [ln for ln in lines if ln][:limit]
 
 
 def _doc_to_parsed_cv_dict(doc: CvBuilderDocumentSchema) -> dict:
@@ -304,75 +311,80 @@ class CvBuilderService:
         if not profile:
             return CvBuilderDocumentSchema(
                 header=CvHeaderSchema(
-                    full_name=getattr(user, "full_name", None),
-                    email=getattr(user, "email", None),
-                    phone=getattr(user, "phone", None),
+                    full_name=_clamp(getattr(user, "full_name", None), 120),
+                    email=_clamp(getattr(user, "email", None), 150),
+                    phone=_clamp(getattr(user, "phone", None), 40),
                 )
             )
 
         return CvBuilderDocumentSchema(
             header=CvHeaderSchema(
-                full_name=profile.full_name,
-                headline=profile.headline,
-                location=profile.current_city,
-                phone=getattr(user, "phone", None),
-                email=getattr(user, "email", None),
-                linkedin_url=profile.linkedin_url,
-                portfolio_url=profile.portfolio_github_url,
+                full_name=_clamp(profile.full_name, 120),
+                headline=_clamp(profile.headline, 180),
+                location=_clamp(profile.current_city, 120),
+                phone=_clamp(getattr(user, "phone", None), 40),
+                email=_clamp(getattr(user, "email", None), 150),
+                linkedin_url=_clamp(profile.linkedin_url, 300),
+                portfolio_url=_clamp(profile.portfolio_github_url, 300),
             ),
-            summary=profile.about_me,
+            summary=_clamp(profile.about_me, 2000),
             experiences=[
                 CvExperienceItemSchema(
-                    job_title=exp.job_title,
-                    company=exp.company_name,
-                    start_date=_fmt_month_year(exp.start_month, exp.start_year),
-                    end_date=_fmt_month_year(exp.end_month, exp.end_year),
+                    job_title=_clamp(exp.job_title, 150),
+                    company=_clamp(exp.company_name, 150),
+                    start_date=_clamp(_fmt_month_year(exp.start_month, exp.start_year), 40),
+                    end_date=_clamp(_fmt_month_year(exp.end_month, exp.end_year), 40),
                     is_current=exp.is_current,
-                    bullets=_split_bullets(exp.description),
+                    bullets=_split_bullets(exp.description, limit=15),
                 )
-                for exp in profile.experiences
+                for exp in (profile.experiences or [])[:20]
             ],
             educations=[
                 CvEducationItemSchema(
-                    degree=edu.qualification,
-                    institution=edu.institution,
-                    field_of_study=edu.field_of_study,
-                    graduation_year=str(edu.graduation_year) if edu.graduation_year else None,
-                    grade=edu.grade_value,
+                    degree=_clamp(edu.qualification, 150),
+                    institution=_clamp(edu.institution, 200),
+                    field_of_study=_clamp(edu.field_of_study, 150),
+                    graduation_year=_clamp(
+                        str(edu.graduation_year) if edu.graduation_year else None, 30
+                    ),
+                    grade=_clamp(edu.grade_value, 40),
                 )
-                for edu in profile.educations
+                for edu in (profile.educations or [])[:10]
             ],
-            skills=[s.canonical_name for s in profile.skills],
+            skills=[s.canonical_name for s in (profile.skills or [])[:80] if s.canonical_name],
             projects=[
                 CvProjectItemSchema(
-                    name=proj.project_name,
-                    role_or_tech=proj.organisation_name,
-                    date_range=" - ".join(
-                        [
-                            d
-                            for d in [
-                                _fmt_month_year(proj.start_month, proj.start_year),
-                                "Present"
-                                if proj.is_ongoing
-                                else _fmt_month_year(proj.end_month, proj.end_year),
+                    name=_clamp(proj.project_name, 150),
+                    role_or_tech=_clamp(proj.organisation_name, 180),
+                    date_range=_clamp(
+                        " - ".join(
+                            [
+                                d
+                                for d in [
+                                    _fmt_month_year(proj.start_month, proj.start_year),
+                                    "Present"
+                                    if proj.is_ongoing
+                                    else _fmt_month_year(proj.end_month, proj.end_year),
+                                ]
+                                if d
                             ]
-                            if d
-                        ]
-                    )
-                    or None,
-                    url=proj.project_url,
-                    bullets=_split_bullets(proj.description),
+                        )
+                        or None,
+                        60,
+                    ),
+                    url=_clamp(proj.project_url, 300),
+                    bullets=_split_bullets(proj.description, limit=10),
                 )
-                for proj in profile.projects
+                for proj in (profile.projects or [])[:15]
             ],
             certifications=[
                 CvCertificationItemSchema(
-                    name=cert.certification_name,
-                    issuer=cert.issuing_organisation,
-                    year=str(cert.issue_year) if cert.issue_year else None,
-                    credential_url=cert.credential_url,
+                    name=_clamp(cert.certification_name, 180),
+                    issuer=_clamp(cert.issuing_organisation, 180),
+                    year=_clamp(str(cert.issue_year) if cert.issue_year else None, 30),
+                    credential_url=_clamp(cert.credential_url, 300),
                 )
-                for cert in profile.certifications
+                for cert in (profile.certifications or [])[:15]
             ],
             custom_sections=[],
         )
