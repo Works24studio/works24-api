@@ -354,7 +354,7 @@ class PlatformBillingService:
         paid_plans = [p for p in plans if p.code != "TRIAL_1"]
 
         return {
-            "eligible_for_trial": eligible_for_trial,
+            "eligible_for_trial": bool(eligible_for_trial and trial_plan is not None),
             "trial_plan": trial_plan,
             "plans": paid_plans,
             "gst_rate": 18,

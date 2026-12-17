@@ -425,53 +425,21 @@ DEFAULT_BILLING_PLANS: list[dict] = [
     },
 ]
 
-LEGACY_DEACTIVATED_PLAN_CODES: tuple[str, ...] = ("SCALE", "ENTERPRISE")
-
 
 async def seed_default_billing_plans(db: AsyncSession) -> None:
-    existing_plans = {
-        p.code: p for p in (await db.execute(select(BillingPlan))).scalars().all()
-    }
+    """
+    Insert-only seeder for default billing plans.
+    Only creates missing plan codes and does not overwrite existing rows,
+    so edits and active/inactive toggles made in /admin/plans persist.
+    """
+    existing_codes = set(
+        (await db.execute(select(BillingPlan.code))).scalars().all()
+    )
     changed = False
 
     for item in DEFAULT_BILLING_PLANS:
-        existing = existing_plans.get(item["code"])
-        if existing:
-            if (
-                existing.name != item["name"]
-                or existing.tagline != item.get("tagline")
-                or existing.price_monthly_inr != item["price_monthly_inr"]
-                or existing.price_annual_inr != item["price_annual_inr"]
-                or existing.trial_days != item["trial_days"]
-                or existing.job_post_credits != item["job_post_credits"]
-                or existing.resume_unlock_credits != item["resume_unlock_credits"]
-                or existing.validity_days != item["validity_days"]
-                or existing.features_json != item["features_json"]
-                or existing.is_popular != item["is_popular"]
-                or existing.is_active != item.get("is_active", True)
-                or existing.sort_order != item["sort_order"]
-            ):
-                existing.name = item["name"]
-                existing.tagline = item.get("tagline")
-                existing.price_monthly_inr = item["price_monthly_inr"]
-                existing.price_annual_inr = item["price_annual_inr"]
-                existing.trial_days = item["trial_days"]
-                existing.job_post_credits = item["job_post_credits"]
-                existing.resume_unlock_credits = item["resume_unlock_credits"]
-                existing.validity_days = item["validity_days"]
-                existing.features_json = item["features_json"]
-                existing.is_popular = item["is_popular"]
-                existing.is_active = item.get("is_active", True)
-                existing.sort_order = item["sort_order"]
-                changed = True
-        else:
+        if item["code"] not in existing_codes:
             db.add(BillingPlan(**item))
-            changed = True
-
-    for old_code in LEGACY_DEACTIVATED_PLAN_CODES:
-        old_plan = existing_plans.get(old_code)
-        if old_plan and old_plan.is_active:
-            old_plan.is_active = False
             changed = True
 
     if changed:
