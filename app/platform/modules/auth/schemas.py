@@ -112,6 +112,15 @@ class RoleSwitchRequest(BaseModel):
     company_id: UUID | None = None
 
 
+class TourStateUpdateRequest(BaseModel):
+    status: Literal["IN_PROGRESS", "COMPLETED", "SKIPPED", "NOT_STARTED"]
+    last_step: int = Field(default=0, ge=0, le=50)
+
+
+class TourPreferencesUpdateRequest(BaseModel):
+    tours_enabled: bool
+
+
 class CompanyWorkspaceItem(BaseModel):
     company_id: UUID
     company_name: str
@@ -139,6 +148,8 @@ class PlatformUserSummary(BaseModel):
     global_roles: list[str]
     global_permissions: list[str]
     companies: list[CompanyWorkspaceItem]
+    tours_enabled: bool = True
+    onboarding_tours: dict = Field(default_factory=dict)
     created_at: datetime
 
 
@@ -181,6 +192,7 @@ class ResetPasswordRequest(BaseModel):
     def validate_match(self) -> None:
         if self.new_password != self.confirm_password:
             raise ValueError("Your new password and confirmation password don't match.")
+
 
 class DeleteOwnAccountRequest(BaseModel):
     password: str = Field(..., min_length=1, max_length=128)

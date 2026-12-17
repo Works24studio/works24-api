@@ -66,6 +66,21 @@ class AdminAuthService:
         return "/admin/dashboard"
 
     @staticmethod
+    def _serialize_admin_summary(user: User, auth_ctx, next_route: str) -> dict:
+        return {
+            "id": user.id,
+            "email": user.email,
+            "account_status": user.account_status,
+            "primary_portal": "ADMIN",
+            "next_route": next_route,
+            "roles": auth_ctx.global_roles,
+            "permissions": auth_ctx.global_permissions,
+            "tours_enabled": bool(getattr(user, "tours_enabled", True)),
+            "onboarding_tours": dict(getattr(user, "onboarding_tours_json", None) or {}),
+            "created_at": user.created_at,
+        }
+
+    @staticmethod
     async def login(
         db: AsyncSession,
         email: str,
@@ -166,16 +181,7 @@ class AdminAuthService:
             "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
             "primary_portal": "ADMIN",
             "next_route": next_route,
-            "admin": {
-                "id": user.id,
-                "email": user.email,
-                "account_status": user.account_status,
-                "primary_portal": "ADMIN",
-                "next_route": next_route,
-                "roles": auth_ctx.global_roles,
-                "permissions": auth_ctx.global_permissions,
-                "created_at": user.created_at,
-            },
+            "admin": AdminAuthService._serialize_admin_summary(user, auth_ctx, next_route),
         }
 
     @staticmethod
@@ -234,16 +240,7 @@ class AdminAuthService:
             "expires_in": settings.ACCESS_TOKEN_EXPIRE_MINUTES * 60,
             "primary_portal": "ADMIN",
             "next_route": next_route,
-            "admin": {
-                "id": user.id,
-                "email": user.email,
-                "account_status": user.account_status,
-                "primary_portal": "ADMIN",
-                "next_route": next_route,
-                "roles": auth_ctx.global_roles,
-                "permissions": auth_ctx.global_permissions,
-                "created_at": user.created_at,
-            },
+            "admin": AdminAuthService._serialize_admin_summary(user, auth_ctx, next_route),
         }
 
     @staticmethod
@@ -272,16 +269,7 @@ class AdminAuthService:
     async def get_admin_profile(db: AsyncSession, admin_user: User) -> dict:
         auth_ctx = await PermissionService.get_user_authorization_context(db=db, user_id=admin_user.id)
         next_route = AdminAuthService._compute_next_route(auth_ctx.global_roles)
-        return {
-            "id": admin_user.id,
-            "email": admin_user.email,
-            "account_status": admin_user.account_status,
-            "primary_portal": "ADMIN",
-            "next_route": next_route,
-            "roles": auth_ctx.global_roles,
-            "permissions": auth_ctx.global_permissions,
-            "created_at": admin_user.created_at,
-        }
+        return AdminAuthService._serialize_admin_summary(admin_user, auth_ctx, next_route)
 
     @staticmethod
     async def request_password_reset(db: AsyncSession, email: str, client_ip: str) -> None:

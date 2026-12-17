@@ -1,5 +1,7 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.admin.modules.auth.schemas import (
     AdminForgotPasswordRequest,
@@ -11,6 +13,8 @@ from app.admin.modules.auth.schemas import (
     AdminResetPasswordRequest,
     AdminResetPasswordVerifyResponse,
     AdminTokenResponse,
+    TourPreferencesUpdateRequest,
+    TourStateUpdateRequest,
 )
 from app.admin.modules.auth.service import AdminAuthService
 from app.core.database import get_db
@@ -112,3 +116,39 @@ async def admin_me(
     db: AsyncSession = Depends(get_db),
 ):
     return await AdminAuthService.get_admin_profile(db=db, admin_user=current_admin)
+
+
+@router.patch("/tours/{tour_id}", status_code=status.HTTP_200_OK)
+async def update_admin_tour_state(
+    tour_id: str,
+    payload: TourStateUpdateRequest,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    tours = dict(current_admin.onboarding_tours_json or {})
+    tours[tour_id[:80]] = {
+        "status": payload.status,
+        "last_step": payload.last_step,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    current_admin.onboarding_tours_json = tours
+    flag_modified(current_admin, "onboarding_tours_json")
+    await db.commit()
+    return {
+        "tours_enabled": current_admin.tours_enabled,
+        "onboarding_tours": tours,
+    }
+
+
+@router.patch("/tours-preferences", status_code=status.HTTP_200_OK)
+async def update_admin_tour_preferences(
+    payload: TourPreferencesUpdateRequest,
+    current_admin: User = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+):
+    current_admin.tours_enabled = payload.tours_enabled
+    await db.commit()
+    return {
+        "tours_enabled": current_admin.tours_enabled,
+        "onboarding_tours": current_admin.onboarding_tours_json or {},
+    }

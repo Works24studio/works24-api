@@ -18,6 +18,15 @@ class AdminLogoutRequest(BaseModel):
     refresh_token: str = Field(..., min_length=20)
 
 
+class TourStateUpdateRequest(BaseModel):
+    status: Literal["IN_PROGRESS", "COMPLETED", "SKIPPED", "NOT_STARTED"]
+    last_step: int = Field(default=0, ge=0, le=50)
+
+
+class TourPreferencesUpdateRequest(BaseModel):
+    tours_enabled: bool
+
+
 class AdminProfileSummary(BaseModel):
     id: UUID
     email: EmailStr
@@ -26,6 +35,8 @@ class AdminProfileSummary(BaseModel):
     next_route: str = "/admin/dashboard"
     roles: list[str]
     permissions: list[str]
+    tours_enabled: bool = True
+    onboarding_tours: dict = Field(default_factory=dict)
     created_at: datetime
 
 

@@ -164,6 +164,46 @@ class PlatformAuthService:
         }
 
     @staticmethod
+    def _serialize_user_summary(
+        user: User,
+        auth_ctx,
+        candidate_profile: CandidateProfile | None,
+        caps: dict,
+    ) -> dict:
+        return {
+            "id": user.id,
+            "email": user.email,
+            "phone": user.phone,
+            "account_status": user.account_status,
+            "is_verified": user.is_verified,
+            "candidate_profile_id": candidate_profile.id if candidate_profile else None,
+            "full_name": candidate_profile.full_name if candidate_profile else None,
+            "primary_portal": caps["primary_portal"],
+            "active_company_id": caps["active_company_id"],
+            "next_route": caps["next_route"],
+            "can_switch_to_candidate": caps["can_switch_to_candidate"],
+            "can_switch_to_employer": caps["can_switch_to_employer"],
+            "has_employer_registration": caps["has_employer_registration"],
+            "is_company_recruiter": caps["is_company_recruiter"],
+            "global_roles": auth_ctx.global_roles,
+            "global_permissions": auth_ctx.global_permissions,
+            "companies": [
+                {
+                    "company_id": c.company_id,
+                    "company_name": c.company_name,
+                    "account_type": c.account_type,
+                    "verification_status": c.verification_status,
+                    "roles": c.roles,
+                    "permissions": c.permissions,
+                }
+                for c in auth_ctx.companies
+            ],
+            "tours_enabled": bool(getattr(user, "tours_enabled", True)),
+            "onboarding_tours": dict(getattr(user, "onboarding_tours_json", None) or {}),
+            "created_at": user.created_at,
+        }
+
+    @staticmethod
     async def _build_auth_response(
         db: AsyncSession,
         user: User,
@@ -229,36 +269,12 @@ class PlatformAuthService:
             "primary_portal": caps["primary_portal"],
             "active_company_id": caps["active_company_id"],
             "next_route": caps["next_route"],
-            "user": {
-                "id": user.id,
-                "email": user.email,
-                "phone": user.phone,
-                "account_status": user.account_status,
-                "is_verified": user.is_verified,
-                "candidate_profile_id": candidate_profile.id if candidate_profile else None,
-                "full_name": candidate_profile.full_name if candidate_profile else None,
-                "primary_portal": caps["primary_portal"],
-                "active_company_id": caps["active_company_id"],
-                "next_route": caps["next_route"],
-                "can_switch_to_candidate": caps["can_switch_to_candidate"],
-                "can_switch_to_employer": caps["can_switch_to_employer"],
-                "has_employer_registration": caps["has_employer_registration"],
-                "is_company_recruiter": caps["is_company_recruiter"],
-                "global_roles": auth_ctx.global_roles,
-                "global_permissions": auth_ctx.global_permissions,
-                "companies": [
-                    {
-                        "company_id": c.company_id,
-                        "company_name": c.company_name,
-                        "account_type": c.account_type,
-                        "verification_status": c.verification_status,
-                        "roles": c.roles,
-                        "permissions": c.permissions,
-                    }
-                    for c in auth_ctx.companies
-                ],
-                "created_at": user.created_at,
-            },
+            "user": PlatformAuthService._serialize_user_summary(
+                user=user,
+                auth_ctx=auth_ctx,
+                candidate_profile=candidate_profile,
+                caps=caps,
+            ),
         }
 
     @staticmethod
@@ -303,6 +319,8 @@ class PlatformAuthService:
             phone=payload.phone.strip() if payload.phone else None,
             account_status="ACTIVE",
             is_verified=otp_verified,
+            tours_enabled=True,
+            onboarding_tours_json={},
         )
         db.add(user)
         await db.flush()
@@ -369,6 +387,8 @@ class PlatformAuthService:
             phone=payload.phone.strip() if payload.phone else None,
             account_status="ACTIVE",
             is_verified=True,
+            tours_enabled=True,
+            onboarding_tours_json={},
         )
         db.add(user)
         await db.flush()
@@ -514,36 +534,12 @@ class PlatformAuthService:
         auth_ctx = await PermissionService.get_user_authorization_context(db=db, user_id=user.id)
         candidate_profile = await PlatformAuthRepository.get_candidate_profile(db=db, user_id=user.id)
         caps = PlatformAuthService._compute_role_capabilities(user, auth_ctx, candidate_profile)
-        return {
-            "id": user.id,
-            "email": user.email,
-            "phone": user.phone,
-            "account_status": user.account_status,
-            "is_verified": user.is_verified,
-            "candidate_profile_id": candidate_profile.id if candidate_profile else None,
-            "full_name": candidate_profile.full_name if candidate_profile else None,
-            "primary_portal": caps["primary_portal"],
-            "active_company_id": caps["active_company_id"],
-            "next_route": caps["next_route"],
-            "can_switch_to_candidate": caps["can_switch_to_candidate"],
-            "can_switch_to_employer": caps["can_switch_to_employer"],
-            "has_employer_registration": caps["has_employer_registration"],
-            "is_company_recruiter": caps["is_company_recruiter"],
-            "global_roles": auth_ctx.global_roles,
-            "global_permissions": auth_ctx.global_permissions,
-            "companies": [
-                {
-                    "company_id": c.company_id,
-                    "company_name": c.company_name,
-                    "account_type": c.account_type,
-                    "verification_status": c.verification_status,
-                    "roles": c.roles,
-                    "permissions": c.permissions,
-                }
-                for c in auth_ctx.companies
-            ],
-            "created_at": user.created_at,
-        }
+        return PlatformAuthService._serialize_user_summary(
+            user=user,
+            auth_ctx=auth_ctx,
+            candidate_profile=candidate_profile,
+            caps=caps,
+        )
 
     @staticmethod
     async def request_password_reset(db: AsyncSession, email: str, client_ip: str) -> None:

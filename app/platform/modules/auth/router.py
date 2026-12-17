@@ -1,10 +1,13 @@
+from datetime import datetime, timezone
 from fastapi import APIRouter, Depends, Request, status
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.database import get_db
 from app.core.middleware import _get_client_ip
 from app.platform.modules.auth.schemas import (
     CandidateRegisterRequest,
+    DeleteOwnAccountRequest,
     EmployerRegisterRequest,
     ForgotPasswordRequest,
     ForgotPasswordVerifyOtpRequest,
@@ -17,8 +20,9 @@ from app.platform.modules.auth.schemas import (
     ResetPasswordVerifyResponse,
     RoleSwitchRequest,
     SendOtpRequest,
+    TourPreferencesUpdateRequest,
+    TourStateUpdateRequest,
     VerifyOtpRequest,
-    DeleteOwnAccountRequest,
 )
 from app.platform.modules.auth.service import PlatformAuthService
 from app.shared.guards.platform_guard import get_current_platform_user
@@ -178,6 +182,43 @@ async def platform_me(
     db: AsyncSession = Depends(get_db),
 ):
     return await PlatformAuthService.get_user_summary(db=db, user=current_user)
+
+
+@router.patch("/tours/{tour_id}", status_code=status.HTTP_200_OK)
+async def update_platform_tour_state(
+    tour_id: str,
+    payload: TourStateUpdateRequest,
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    tours = dict(current_user.onboarding_tours_json or {})
+    tours[tour_id[:80]] = {
+        "status": payload.status,
+        "last_step": payload.last_step,
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+    }
+    current_user.onboarding_tours_json = tours
+    flag_modified(current_user, "onboarding_tours_json")
+    await db.commit()
+    return {
+        "tours_enabled": current_user.tours_enabled,
+        "onboarding_tours": tours,
+    }
+
+
+@router.patch("/tours-preferences", status_code=status.HTTP_200_OK)
+async def update_platform_tour_preferences(
+    payload: TourPreferencesUpdateRequest,
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    current_user.tours_enabled = payload.tours_enabled
+    await db.commit()
+    return {
+        "tours_enabled": current_user.tours_enabled,
+        "onboarding_tours": current_user.onboarding_tours_json or {},
+    }
+
 
 @router.delete("/account", status_code=status.HTTP_200_OK)
 async def delete_own_platform_account(
