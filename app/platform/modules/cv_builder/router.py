@@ -70,6 +70,17 @@ async def create_or_duplicate_document(
     )
 
 
+@router.delete("/documents/{doc_id}", status_code=status.HTTP_200_OK)
+async def delete_document(
+    doc_id: UUID,
+    db: AsyncSession = Depends(get_db),
+    current_user: User = Depends(
+        require_candidate_permission(PermissionCode.CANDIDATE_CV_MANAGE)
+    ),
+):
+    return await CvBuilderService.delete_document(db, current_user, doc_id)
+
+
 @router.get("/prefill-from-profile", response_model=CvBuilderDocumentSchema)
 async def prefill_from_profile(
     db: AsyncSession = Depends(get_db),

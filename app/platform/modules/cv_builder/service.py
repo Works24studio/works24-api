@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -6,6 +8,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
 from app.core.audit import log_audit_event
+from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.platform.modules.coins.service import CoinsService
 from app.platform.modules.cv_builder.pdf_renderer import render_ats_cv_pdf
@@ -27,6 +30,8 @@ from app.shared.models.cv_builder import (
     CvPersonUnlock,
 )
 from app.shared.models.user import User
+
+logger = logging.getLogger(__name__)
 
 MONTH_NAMES = [
     "", "Jan", "Feb", "Mar", "Apr", "May", "Jun",
@@ -54,6 +59,18 @@ def _split_bullets(text: str | None, limit: int = 10) -> list[str]:
         return []
     lines = [ln.strip().lstrip("•-* ").strip() for ln in text.splitlines()]
     return [ln for ln in lines if ln][:limit]
+
+
+def _dispatch_email_non_blocking(to_email: str, subject: str, html_body: str) -> None:
+    task = asyncio.create_task(
+        send_email(to_email=to_email, subject=subject, html_body=html_body)
+    )
+
+    def _on_done(t: asyncio.Task) -> None:
+        if not t.cancelled() and t.exception():
+            logger.warning("CV Builder email failed for %s: %s", to_email, t.exception())
+
+    task.add_done_callback(_on_done)
 
 
 def _doc_to_parsed_cv_dict(doc: CvBuilderDocumentSchema) -> dict:
@@ -295,6 +312,30 @@ class CvBuilderService:
         }
 
     @staticmethod
+    async def delete_document(db: AsyncSession, user: User, doc_id: UUID) -> dict:
+        doc = (
+            await db.execute(
+                select(CvDocument).where(
+                    CvDocument.id == doc_id,
+                    CvDocument.owner_user_id == user.id,
+                )
+            )
+        ).scalar_one_or_none()
+        if not doc:
+            raise ResourceNotFoundError("CV document not found.")
+
+        await db.delete(doc)
+        await log_audit_event(
+            db=db,
+            actor_user_id=user.id,
+            action=f"CV_DOCUMENT_DELETED:{doc_id}",
+            resource_type="CV_DOCUMENT",
+            resource_id=str(doc_id),
+        )
+        await db.commit()
+        return {"deleted": True, "id": str(doc_id)}
+
+    @staticmethod
     async def prefill_from_profile(db: AsyncSession, user: User) -> CvBuilderDocumentSchema:
         stmt = (
             select(CandidateProfile)
@@ -477,7 +518,7 @@ class CvBuilderService:
     ) -> tuple[bytes, str, int, bool]:
         """
         Generates the PDF BEFORE charging.
-        - SELF CVs are always free and unlimited.
+        - SELF CVs are free and unlimited.
         - OTHER_PERSON CVs cost 1 Works24 Coin on first download only.
         - Debit + unlock happen in one atomic DB transaction after PDF bytes are ready.
         """
@@ -567,4 +608,19 @@ class CvBuilderService:
             resource_id=str(person_locked.id),
         )
         await db.commit()
+
+        if user.email:
+            _dispatch_email_non_blocking(
+                to_email=user.email,
+                subject=f"CV Profile Unlocked — {person_locked.display_name}",
+                html_body=(
+                    f"<p>Hi {getattr(user, 'full_name', None) or 'there'},</p>"
+                    f"<p>You used <strong>1 Works24 Coin</strong> to unlock "
+                    f"<strong>{person_locked.display_name}</strong>'s CV profile.</p>"
+                    f"<p><strong>Remaining Balance:</strong> {balance_after} Coin(s)</p>"
+                    "<p>Future edits, role-specific versions, and PDF downloads for "
+                    "this person are now free.</p>"
+                ),
+            )
+
         return pdf_bytes, filename, balance_after, True
