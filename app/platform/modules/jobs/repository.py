@@ -1,9 +1,10 @@
 from datetime import date
 from uuid import UUID
-from sqlalchemy import String, cast, func, or_, select
+from sqlalchemy import String, case, cast, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
+from app.platform.modules.jobs.locations import expand_location_terms
 from app.shared.models.application import JobApplication
 from app.shared.models.company import Company
 from app.shared.models.engagement import SavedJob
@@ -96,11 +97,13 @@ class JobRepository:
         db: AsyncSession,
         q: str | None = None,
         location: str | None = None,
+        state: str | None = None,
         workplace_type: str | None = None,
         experience_range: str | None = None,
         department: str | None = None,
         employment_type: str | None = None,
         min_salary_lpa: float | None = None,
+        sort_by: str = "relevance",
         limit: int = 25,
         offset: int = 0,
     ) -> tuple[list[Job], int]:
@@ -109,8 +112,10 @@ class JobRepository:
             Job.status == "PUBLISHED",
             or_(Job.application_deadline.is_(None), Job.application_deadline >= today),
         ]
-        if q:
-            term = f"%{q.strip()}%"
+
+        q_clean = (q or "").strip()
+        if q_clean:
+            term = f"%{q_clean}%"
             filters.append(
                 or_(
                     Job.job_title.ilike(term),
@@ -120,14 +125,18 @@ class JobRepository:
                     Job.job_description.ilike(term),
                 )
             )
-        if location:
-            loc_term = f"%{location.strip()}%"
-            filters.append(
-                or_(
-                    Job.job_location.ilike(loc_term),
-                    Job.workplace_type == "REMOTE",
-                )
-            )
+
+        loc_clean = (location or "").strip()
+        if loc_clean.lower() == "remote":
+            filters.append(Job.workplace_type == "REMOTE")
+        else:
+            expanded_terms = expand_location_terms(location=loc_clean or None, state=state)
+            if expanded_terms:
+                loc_clauses = [Job.job_location.ilike(f"%{t}%") for t in expanded_terms]
+                if workplace_type != "ONSITE":
+                    loc_clauses.append(Job.workplace_type == "REMOTE")
+                filters.append(or_(*loc_clauses))
+
         if workplace_type:
             filters.append(Job.workplace_type == workplace_type)
         if experience_range:
@@ -139,13 +148,28 @@ class JobRepository:
         if min_salary_lpa is not None:
             filters.append(Job.salary_max_lpa >= min_salary_lpa)
 
+        order_clauses = []
+        if sort_by == "salary_high":
+            order_clauses.append(Job.salary_max_lpa.desc().nullslast())
+        elif sort_by == "relevance" and q_clean:
+            term = f"%{q_clean}%"
+            relevance_rank = case(
+                (Job.job_title.ilike(term), 3),
+                (cast(Job.target_skills, String).ilike(term), 2),
+                (Company.name.ilike(term), 1),
+                else_=0,
+            )
+            order_clauses.append(relevance_rank.desc())
+
+        order_clauses.extend([Job.published_at.desc().nullslast(), Job.created_at.desc()])
+
         total_expr = func.count(Job.id).over().label("total_count")
         stmt = (
             select(Job, total_expr)
             .join(Company, Company.id == Job.company_id)
             .options(selectinload(Job.company), selectinload(Job.client_company))
             .where(*filters)
-            .order_by(Job.published_at.desc().nullslast(), Job.created_at.desc())
+            .order_by(*order_clauses)
             .limit(limit)
             .offset(offset)
         )
