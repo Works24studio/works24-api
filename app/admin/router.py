@@ -12,7 +12,7 @@ from app.admin.modules.reports.router import router as admin_reports_router
 from app.admin.modules.platform_ops.router import router as admin_platform_ops_router
 from app.admin.modules.billing.router import router as admin_billing_router
 from app.admin.modules.coins_governance.router import router as admin_coins_router
-
+from app.admin.modules.announcements.router import router as admin_announcements_router
 
 admin_router = APIRouter(prefix="/admin")
 admin_router.include_router(admin_auth_router)
@@ -28,3 +28,4 @@ admin_router.include_router(admin_reports_router)
 admin_router.include_router(admin_platform_ops_router)
 admin_router.include_router(admin_billing_router)
 admin_router.include_router(admin_coins_router)
+admin_router.include_router(admin_announcements_router)

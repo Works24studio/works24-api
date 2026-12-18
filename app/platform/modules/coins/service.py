@@ -10,6 +10,7 @@ from app.core.audit import log_audit_event
 from app.core.config import settings
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.platform.modules.billing.cashfree_client import CashfreeClient
+from app.platform.modules.notifications.service import NotificationService
 from app.shared.models.cv_builder import (
     CandidateCoinTransaction,
     CandidateCoinWallet,
@@ -256,6 +257,16 @@ class CoinsService:
                     idempotency_key=idempotency_key,
                     description=f"Purchased {pack_name} ({order.coins_count} coin(s))",
                 )
+            )
+
+            await NotificationService.emit(
+                db,
+                user_id=order.user_id,
+                category="BILLING",
+                severity="SUCCESS",
+                title=f"{order.coins_count} Works24 Coin(s) Credited",
+                message=f"Your coin pack purchase ({pack_name}) is complete. Ready to use in Design Your CV.",
+                action_url="/candidate/cv-builder",
             )
 
         await log_audit_event(

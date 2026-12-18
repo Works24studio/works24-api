@@ -41,27 +41,58 @@ async def get_current_platform_user(
     try:
         payload = decode_access_token(credentials.credentials)
         if payload.get("aud") != PLATFORM_TOKEN_AUDIENCE:
-            raise PermissionDeniedError("Please sign in through the Works24 Candidate or Employer portal.")
+            raise PermissionDeniedError(
+                "Please sign in through the Works24 Candidate or Employer portal."
+            )
         user_id = UUID(payload["sub"])
     except PermissionDeniedError:
         raise
     except (ValueError, TypeError) as exc:
-        raise InvalidCredentialsError("Your session has expired. Please sign in again.") from exc
+        raise InvalidCredentialsError(
+            "Your session has expired. Please sign in again."
+        ) from exc
 
     status_cache_key = f"auth:user_status:{user_id}"
     cached_status = await cache_get_json(status_cache_key)
     if cached_status == "SUSPENDED":
         raise AccountSuspendedError()
 
-    user = (await db.execute(select(User).where(User.id == user_id))).scalar_one_or_none()
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
     if not user:
-        raise InvalidCredentialsError("We couldn't find your account. Please sign in again.")
+        raise InvalidCredentialsError(
+            "We couldn't find your account. Please sign in again."
+        )
 
     await cache_set_json(status_cache_key, user.account_status, ttl_seconds=60)
 
     if user.account_status != "ACTIVE":
         raise AccountSuspendedError()
 
+    return user
+
+
+async def get_optional_platform_user(
+    credentials: HTTPAuthorizationCredentials | None = Depends(platform_bearer),
+    db: AsyncSession = Depends(get_db),
+) -> User | None:
+    """Returns the authenticated platform User if a valid bearer token is provided, else None."""
+    if not credentials or not credentials.credentials:
+        return None
+    try:
+        payload = decode_access_token(credentials.credentials)
+        if payload.get("aud") != PLATFORM_TOKEN_AUDIENCE:
+            return None
+        user_id = UUID(payload["sub"])
+    except Exception:
+        return None
+
+    user = (
+        await db.execute(select(User).where(User.id == user_id))
+    ).scalar_one_or_none()
+    if not user or user.account_status != "ACTIVE":
+        return None
     return user
 
 
@@ -82,7 +113,9 @@ def require_candidate_permission(permission: PermissionCode) -> Callable:
             company_id=None,
         )
         if not allowed:
-            raise PermissionDeniedError("Your account doesn't have access to this job seeker feature.")
+            raise PermissionDeniedError(
+                "Your account doesn't have access to this job seeker feature."
+            )
 
         await cache_set_json(perm_cache_key, True, ttl_seconds=60)
         return user
@@ -109,12 +142,16 @@ def require_company_permission(permission: PermissionCode) -> Callable:
             ).scalar_one_or_none()
             if not has_any_company:
                 raise EmployerRegistrationRequiredError()
-            raise PermissionDeniedError("Please select your active company or agency workspace to continue.")
+            raise PermissionDeniedError(
+                "Please select your active company or agency workspace to continue."
+            )
 
         try:
             company_uuid = UUID(x_company_id)
         except ValueError as exc:
-            raise PermissionDeniedError("The selected company workspace ID isn't valid.") from exc
+            raise PermissionDeniedError(
+                "The selected company workspace ID isn't valid."
+            ) from exc
 
         perm_cache_key = f"auth:perm:{user.id}:{company_uuid}:{permission.value}"
         cached_perm = await cache_get_json(perm_cache_key)
@@ -140,7 +177,9 @@ def require_company_permission(permission: PermissionCode) -> Callable:
             ).scalar_one_or_none()
             if not has_any_company:
                 raise EmployerRegistrationRequiredError()
-            raise PermissionDeniedError("You don't have permission for this action in the selected workspace.")
+            raise PermissionDeniedError(
+                "You don't have permission for this action in the selected workspace."
+            )
 
         await cache_set_json(perm_cache_key, True, ttl_seconds=60)
         return CompanyScopedPrincipal(user=user, company_id=company_uuid)

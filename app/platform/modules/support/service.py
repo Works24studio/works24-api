@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.platform.modules.notifications.service import NotificationService
 from app.platform.modules.support.constants import SLA_HOURS_BY_PRIORITY, TICKET_CATEGORIES
 from app.platform.modules.support.notifications import (
     build_ticket_created_user_email,
@@ -66,7 +67,6 @@ class UserSupportService:
     @staticmethod
     def serialize_ticket_thread(ticket: SupportTicket) -> dict:
         summary = UserSupportService.serialize_ticket_summary(ticket)
-        # Strictly exclude internal staff-only notes from user responses
         public_messages = [
             {
                 "message_id": m.id,
@@ -203,6 +203,18 @@ class UserSupportService:
         if ticket.status in ("WAITING_ON_USER", "RESOLVED"):
             ticket.status = "IN_PROGRESS"
             ticket.resolved_at = None
+
+        if ticket.assigned_to_user_id:
+            await NotificationService.emit(
+                db,
+                user_id=ticket.assigned_to_user_id,
+                realm="ADMIN",
+                category="SUPPORT",
+                severity="INFO",
+                title=f"User Replied on {ticket.ticket_code}",
+                message=f"{user.email} replied to '{ticket.subject}'.",
+                action_url="/admin/support",
+            )
 
         assignee_email = ticket.assignee.email if ticket.assignee else None
         t_code = ticket.ticket_code

@@ -31,6 +31,7 @@ from app.platform.modules.jobs.schemas import (
     JobLifecycleStatusRequest,
     JobPublishRequest,
 )
+from app.platform.modules.notifications.service import NotificationService
 from app.shared.intelligence.normalizers import normalize_skill_tag
 from app.shared.models.company import Company
 from app.shared.models.job import AgencyClientCompany, CandidateJobAlertPreference, Job
@@ -540,6 +541,17 @@ class JobService:
             amount=1,
             reason=f"Job Published: {job.job_title[:120]}",
             reference_id=f"JOB:{job.id}",
+        )
+
+        await NotificationService.emit(
+            db,
+            user_id=user.id,
+            company_id=company.id,
+            category="JOB",
+            severity="INFO",
+            title=f"Job Submitted for Review: {job.job_title}",
+            message="Your job listing is in our moderation queue and will go live once approved.",
+            action_url="/employer/jobs",
         )
 
         await log_audit_event(

@@ -16,6 +16,7 @@ from app.admin.modules.support_crm.schemas import (
 )
 from app.core.audit import log_audit_event
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
+from app.platform.modules.notifications.service import NotificationService
 from app.platform.modules.support.constants import SLA_HOURS_BY_PRIORITY
 from app.shared.models.rbac import Role, UserRoleAssignment
 from app.shared.models.support import SupportTicket, SupportTicketMessage
@@ -109,7 +110,6 @@ class AdminSupportService:
                     code="SUPPORT_ASSIGN_FORBIDDEN",
                 )
 
-            # Verify target user is an active internal staff member
             target_staff = (
                 await db.execute(
                     select(User)
@@ -131,6 +131,18 @@ class AdminSupportService:
             if ticket.status == "OPEN":
                 ticket.status = "IN_PROGRESS"
             notes.append(f"Assigned to {target_staff.email}")
+
+            if target_staff.id != actor_admin.id:
+                await NotificationService.emit(
+                    db,
+                    user_id=target_staff.id,
+                    realm="ADMIN",
+                    category="SUPPORT",
+                    severity="INFO",
+                    title=f"Ticket Assigned: {ticket.ticket_code}",
+                    message=f"{ticket.subject} has been assigned to you.",
+                    action_url="/admin/support",
+                )
 
         if payload.priority is not None and payload.priority != ticket.priority:
             old_p = ticket.priority
@@ -175,7 +187,6 @@ class AdminSupportService:
 
         now = datetime.now(timezone.utc)
 
-        # Auto-assign to replying agent if currently unassigned
         if not ticket.assigned_to_user_id:
             ticket.assigned_to_user_id = actor_admin.id
             ticket.assigned_at = now
@@ -201,6 +212,21 @@ class AdminSupportService:
             else:
                 ticket.status = "WAITING_ON_USER"
             send_email = True
+
+            await NotificationService.emit(
+                db,
+                user_id=ticket.requester_user_id,
+                company_id=ticket.company_id,
+                category="SUPPORT",
+                severity="SUCCESS" if payload.mark_resolved else "INFO",
+                title=(
+                    f"Ticket Resolved: {ticket.ticket_code}"
+                    if payload.mark_resolved
+                    else f"Support Reply on {ticket.ticket_code}"
+                ),
+                message=f"Works24 Support responded to '{ticket.subject}'.",
+                action_url="/platform/support",
+            )
 
         requester_email = ticket.requester.email if ticket.requester else None
         t_code = ticket.ticket_code
@@ -246,6 +272,18 @@ class AdminSupportService:
             ticket.resolved_at = now
         if payload.status == "CLOSED" and not ticket.closed_at:
             ticket.closed_at = now
+
+        if payload.status in ("RESOLVED", "CLOSED"):
+            await NotificationService.emit(
+                db,
+                user_id=ticket.requester_user_id,
+                company_id=ticket.company_id,
+                category="SUPPORT",
+                severity="SUCCESS" if payload.status == "RESOLVED" else "INFO",
+                title=f"Ticket {payload.status.title()}: {ticket.ticket_code}",
+                message=f"Your support ticket '{ticket.subject}' has been marked as {payload.status.lower()}.",
+                action_url="/platform/support",
+            )
 
         db.add(
             SupportTicketMessage(

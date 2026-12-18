@@ -26,6 +26,7 @@ from app.platform.modules.billing.schemas import (
     CheckoutQuoteRequest,
     CreateCheckoutOrderRequest,
 )
+from app.platform.modules.notifications.service import NotificationService
 from app.shared.models.billing import (
     BillingInvoice,
     BillingPayment,
@@ -304,6 +305,17 @@ class PlatformBillingService:
                     reference_id="FREE_PLAN",
                 )
             )
+
+        await NotificationService.emit(
+            db,
+            user_id=user.id,
+            company_id=company_id,
+            category="BILLING",
+            severity="SUCCESS",
+            title="Free Plan Activated",
+            message=f"Your Free plan is active with {free_plan.job_post_credits} job posting credit.",
+            action_url="/employer/billing",
+        )
 
         await log_audit_event(
             db=db,
@@ -908,6 +920,18 @@ class PlatformBillingService:
             total_inr=payment.total_amount_inr,
         )
         db.add(invoice)
+
+        if payment.user_id:
+            await NotificationService.emit(
+                db,
+                user_id=payment.user_id,
+                company_id=payment.company_id,
+                category="BILLING",
+                severity="SUCCESS",
+                title=f"Plan Activated: {plan.name}",
+                message=f"Payment {payment.payment_code} confirmed. Tax Invoice {inv_num} is ready in Billing.",
+                action_url="/employer/billing",
+            )
 
         await log_audit_event(
             db=db,

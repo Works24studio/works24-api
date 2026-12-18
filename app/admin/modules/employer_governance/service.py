@@ -17,7 +17,8 @@ from app.core.config import settings
 from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.core.redis import cache_delete_pattern
-from app.shared.models.company import AgencyClient
+from app.platform.modules.notifications.service import NotificationService
+from app.shared.models.company import AgencyClient, CompanyMember
 from app.shared.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -96,6 +97,39 @@ class EmployerGovernanceService:
 
         company.verification_status = payload.status
         company.rejection_reason = payload.rejection_reason.strip() if payload.rejection_reason else None
+
+        if payload.status in {"VERIFIED", "REJECTED"}:
+            member_user_ids = list(
+                (
+                    await db.execute(
+                        select(CompanyMember.user_id).where(
+                            CompanyMember.company_id == company.id,
+                            CompanyMember.membership_status == "ACTIVE",
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if member_user_ids:
+                await NotificationService.emit_bulk(
+                    db,
+                    user_ids=member_user_ids,
+                    company_id=company.id,
+                    category="SYSTEM",
+                    severity="SUCCESS" if payload.status == "VERIFIED" else "WARNING",
+                    title=(
+                        f"Organisation Verified: {company.name}"
+                        if payload.status == "VERIFIED"
+                        else f"Verification Update Needed: {company.name}"
+                    ),
+                    message=(
+                        "Your hiring profile is verified. You can now publish jobs on Works24."
+                        if payload.status == "VERIFIED"
+                        else f"Review feedback: {company.rejection_reason or 'Please update your hiring profile details.'}"
+                    ),
+                    action_url="/employer/profile",
+                )
 
         await log_audit_event(
             db=db,

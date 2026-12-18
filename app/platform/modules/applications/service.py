@@ -26,6 +26,7 @@ from app.platform.modules.engagement.repository import EngagementRepository
 from app.platform.modules.jobs.matching_engine import score_job_for_candidate
 from app.platform.modules.jobs.repository import JobRepository
 from app.platform.modules.jobs.service import JobService
+from app.platform.modules.notifications.service import NotificationService
 from app.shared.models.application import ApplicationStatusEvent, JobApplication
 from app.shared.models.engagement import CandidateVisibilitySetting
 from app.shared.models.user import User
@@ -420,6 +421,18 @@ class ApplicationService:
                 )
             ).scalar_one_or_none()
 
+            # In-app alert to Recruiter / Employer
+            await NotificationService.emit(
+                db,
+                user_id=job.created_by_user_id,
+                company_id=job.company_id,
+                category="ATS",
+                severity="INFO",
+                title=f"New Applicant: {job.job_title}",
+                message=f"{profile.full_name} applied ({fit['match_score']}% AI match).",
+                action_url=f"/employer/jobs/{job.id}/applicants",
+            )
+
         job_card = JobService.serialize_public_job_card(job)
         cand_name = profile.full_name
         cand_email = user.email
@@ -632,7 +645,6 @@ class ApplicationService:
                 payload.recruiter_internal_notes.strip()
             )
 
-        # Respect candidate notification opt-out preference from engagement settings
         vis_pref = (
             await db.execute(
                 select(
@@ -654,6 +666,24 @@ class ApplicationService:
                 new_status=payload.new_status,
                 interview_details=app.interview_details_json,
                 candidate_note=payload.candidate_visible_note,
+            )
+
+        # In-app alert to Candidate on ATS stage update
+        if cand_user.id != actor_user.id:
+            stage_label = payload.new_status.replace("_", " ").title()
+            await NotificationService.emit(
+                db,
+                user_id=cand_user.id,
+                category="ATS",
+                severity=(
+                    "SUCCESS"
+                    if payload.new_status
+                    in ("SHORTLISTED", "INTERVIEW_SCHEDULED", "OFFERED", "HIRED")
+                    else "INFO"
+                ),
+                title=f"Application Update: {app.job.job_title}",
+                message=f"Your application status moved to {stage_label}.",
+                action_url="/candidate/applications",
             )
 
         db.add(

@@ -2,6 +2,7 @@ import asyncio
 import logging
 from datetime import datetime, timezone
 from uuid import UUID
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.admin.modules.job_moderation.repository import (
@@ -14,6 +15,8 @@ from app.core.config import settings
 from app.core.email import send_email
 from app.core.exceptions import ResourceNotFoundError, Works24Exception
 from app.core.redis import cache_delete, cache_delete_pattern, cache_get_json, cache_set_json
+from app.platform.modules.notifications.service import NotificationService
+from app.shared.models.candidate import CandidateProfile
 from app.shared.models.job import Job
 from app.shared.models.user import User
 
@@ -55,7 +58,6 @@ class AdminJobModerationService:
             "company_id": job.company_id,
             "company_name": job.company.name,
             "company_verification_status": job.company.verification_status,
-            # Unmasked true client name for Super Admin governance
             "client_company_name": job.client_company.client_name if job.client_company else None,
             "is_client_confidential": job.is_client_confidential,
             "department": job.department,
@@ -130,6 +132,10 @@ class AdminJobModerationService:
         note_display = notes or "Please review and update your job details."
         portal_jobs_url = f"{settings.EMPLOYER_PORTAL_URL.rstrip('/')}/employer/jobs"
 
+        notif_severity = "INFO"
+        notif_title = f"Job Update: {job.job_title}"
+        notif_message = note_display
+
         if payload.decision == "APPROVE_AND_ACTIVATE":
             if job.status == "DRAFT":
                 raise Works24Exception(
@@ -144,6 +150,9 @@ class AdminJobModerationService:
             if not job.published_at:
                 job.published_at = now
             audit_action = "ADMIN_JOB_APPROVED_AND_ACTIVATED"
+            notif_severity = "SUCCESS"
+            notif_title = f"Job Live: {job.job_title}"
+            notif_message = "Your job posting has been approved and is now live for candidates."
             email_subject = f"Live on Works24: {job.job_title} is now published"
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
@@ -163,6 +172,9 @@ class AdminJobModerationService:
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_REJECTED"
+            notif_severity = "WARNING"
+            notif_title = f"Updates Needed: {job.job_title}"
+            notif_message = f"Your job posting was not approved yet. Note: {note_display}"
             email_subject = f"Updates needed for your job posting: {job.job_title}"
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
@@ -178,6 +190,9 @@ class AdminJobModerationService:
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_SUSPENDED"
+            notif_severity = "URGENT"
+            notif_title = f"Job Suspended: {job.job_title}"
+            notif_message = f"Your job listing was paused by moderation. Reason: {note_display}"
             email_subject = f"Listing paused by Works24 moderation: {job.job_title}"
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
@@ -191,6 +206,9 @@ class AdminJobModerationService:
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_CLOSED"
+            notif_severity = "INFO"
+            notif_title = f"Job Closed: {job.job_title}"
+            notif_message = f"Your job listing has been marked as closed. {note_display}"
             email_subject = f"Job listing closed: {job.job_title}"
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
@@ -204,11 +222,52 @@ class AdminJobModerationService:
             job.reviewed_by_admin_id = admin_user.id
             job.reviewed_at = now
             audit_action = "ADMIN_JOB_REOPENED_FOR_REVIEW"
+            notif_severity = "INFO"
+            notif_title = f"Job Reopened for Review: {job.job_title}"
+            notif_message = "Your job listing has been moved back to Pending Review."
             email_subject = f"Job reopened for review: {job.job_title}"
             email_body = (
                 f"<p>Hi {job.company.name} team,</p>"
                 f"<p>Your listing <strong>{job.job_title}</strong> has been moved back to <strong>PENDING REVIEW</strong>.</p>"
             )
+
+        # In-app alert to Employer who posted the job
+        if job.created_by_user_id:
+            await NotificationService.emit(
+                db,
+                user_id=job.created_by_user_id,
+                company_id=job.company_id,
+                category="JOB",
+                severity=notif_severity,
+                title=notif_title,
+                message=notif_message,
+                action_url="/employer/jobs",
+            )
+
+        # When a new job goes live, alert active candidates (capped to 100 for fast commits)
+        if payload.decision == "APPROVE_AND_ACTIVATE":
+            candidate_user_ids = list(
+                (
+                    await db.execute(
+                        select(CandidateProfile.user_id)
+                        .where(CandidateProfile.profile_status == "ACTIVE")
+                        .limit(100)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            if candidate_user_ids:
+                loc_str = f" in {job.job_location}" if job.job_location else ""
+                await NotificationService.emit_bulk(
+                    db,
+                    user_ids=[uid for uid in candidate_user_ids if uid != job.created_by_user_id],
+                    category="JOB",
+                    severity="INFO",
+                    title=f"New Job Posted: {job.job_title}",
+                    message=f"{job.company.name} is hiring for {job.job_title}{loc_str}. Check your fit and apply now.",
+                    action_url=f"/jobs?job={job.id}",
+                )
 
         await log_audit_event(
             db=db,

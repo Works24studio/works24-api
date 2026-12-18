@@ -33,6 +33,11 @@ from app.shared.models.cv_builder import (
     CvPersonUnlock,
     CoinPackOrder,
 )
+from app.shared.models.notification import (
+    AnnouncementUserRead,
+    SystemAnnouncement,
+    UserNotification,
+)
 
 __all__ = [
     "Base",
@@ -75,4 +80,7 @@ __all__ = [
     "CandidateCoinTransaction",
     "CvPersonUnlock",
     "CoinPackOrder",
+    "AnnouncementUserRead",
+    "SystemAnnouncement",
+    "UserNotification",
 ]
