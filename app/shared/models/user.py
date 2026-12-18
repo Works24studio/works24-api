@@ -1,6 +1,6 @@
 import uuid
 from datetime import datetime
-from sqlalchemy import Boolean, DateTime, ForeignKey, String, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.core.database import Base
@@ -19,6 +19,7 @@ class User(Base):
         index=True,
     )
     is_verified: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    login_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     tours_enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default="true")
     onboarding_tours_json: Mapped[dict] = mapped_column(JSONB, nullable=False, default=dict, server_default="{}")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), nullable=False)

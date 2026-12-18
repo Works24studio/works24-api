@@ -136,6 +136,7 @@ class PlatformUserSummary(BaseModel):
     phone: str | None
     account_status: str
     is_verified: bool
+    is_first_visit: bool = False
     candidate_profile_id: UUID | None
     full_name: str | None
     primary_portal: Literal["CANDIDATE", "EMPLOYER"] = "CANDIDATE"

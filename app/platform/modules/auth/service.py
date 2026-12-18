@@ -176,6 +176,7 @@ class PlatformAuthService:
             "phone": user.phone,
             "account_status": user.account_status,
             "is_verified": user.is_verified,
+            "is_first_visit": (getattr(user, "login_count", 0) or 0) == 0,
             "candidate_profile_id": candidate_profile.id if candidate_profile else None,
             "full_name": candidate_profile.full_name if candidate_profile else None,
             "primary_portal": caps["primary_portal"],
@@ -319,6 +320,7 @@ class PlatformAuthService:
             phone=payload.phone.strip() if payload.phone else None,
             account_status="ACTIVE",
             is_verified=otp_verified,
+            login_count=0,
             tours_enabled=True,
             onboarding_tours_json={},
         )
@@ -387,6 +389,7 @@ class PlatformAuthService:
             phone=payload.phone.strip() if payload.phone else None,
             account_status="ACTIVE",
             is_verified=True,
+            login_count=0,
             tours_enabled=True,
             onboarding_tours_json={},
         )
@@ -476,6 +479,8 @@ class PlatformAuthService:
 
         if user.account_status != "ACTIVE":
             raise AccountSuspendedError()
+
+        user.login_count = (user.login_count or 0) + 1
 
         await log_audit_event(
             db=db,
