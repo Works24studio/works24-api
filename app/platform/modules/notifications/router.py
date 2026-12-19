@@ -62,6 +62,19 @@ async def mark_notifications_read(
     )
 
 
+@router.delete("/clear-all", status_code=status.HTTP_200_OK)
+async def clear_all_notifications(
+    portal: str | None = Query(default=None),
+    current_user: User = Depends(get_current_platform_user),
+    db: AsyncSession = Depends(get_db),
+):
+    return await NotificationService.clear_all(
+        db=db,
+        user=current_user,
+        portal_hint=portal,
+    )
+
+
 @router.get("/banners", status_code=status.HTTP_200_OK)
 async def get_active_system_banners(
     portal: str | None = Query(default=None),

@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from uuid import UUID
 
-from sqlalchemy import and_, func, or_, select, update
+from sqlalchemy import and_, delete, func, or_, select, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -210,7 +210,7 @@ class NotificationService:
         personal_stmt = personal_stmt.order_by(UserNotification.created_at.desc()).limit(limit)
         personal_rows = list((await db.execute(personal_stmt)).scalars().all())
 
-        # 2. Targeted active announcements
+        # 2. Targeted active announcements (excluding cleared ones)
         ann_stmt = (
             select(SystemAnnouncement, AnnouncementUserRead)
             .outerjoin(
@@ -220,7 +220,10 @@ class NotificationService:
                     AnnouncementUserRead.user_id == user.id,
                 ),
             )
-            .where(NotificationService._active_announcements_filter(now, audiences))
+            .where(
+                NotificationService._active_announcements_filter(now, audiences),
+                AnnouncementUserRead.cleared_at.is_(None),
+            )
             .order_by(SystemAnnouncement.created_at.desc())
             .limit(15)
         )
@@ -357,6 +360,69 @@ class NotificationService:
 
         new_unread = await NotificationService.get_unread_count(db, user, portal_hint)
         return {"status": "ok", "unread_count": new_unread}
+
+    @staticmethod
+    async def clear_all(
+        db: AsyncSession,
+        user: User,
+        portal_hint: str | None = None,
+    ) -> dict:
+        """
+        Hard-deletes all personal user_notifications for this user to keep the DB clean,
+        and marks active shared announcements as read, dismissed, and cleared for this user only.
+        """
+        now = datetime.now(timezone.utc)
+
+        del_res = await db.execute(
+            delete(UserNotification).where(UserNotification.user_id == user.id)
+        )
+        deleted_count = del_res.rowcount or 0
+
+        audiences = _resolve_user_audiences(user, portal_hint)
+        active_ann_ids = list(
+            (
+                await db.execute(
+                    select(SystemAnnouncement.id).where(
+                        NotificationService._active_announcements_filter(now, audiences)
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for aid in active_ann_ids:
+            stmt = (
+                pg_insert(AnnouncementUserRead)
+                .values(
+                    announcement_id=aid,
+                    user_id=user.id,
+                    read_at=now,
+                    dismissed_banner_at=now,
+                    cleared_at=now,
+                )
+                .on_conflict_do_update(
+                    constraint="uq_announcement_user_read",
+                    set_={
+                        "read_at": now,
+                        "dismissed_banner_at": now,
+                        "cleared_at": now,
+                    },
+                )
+            )
+            await db.execute(stmt)
+
+        await db.commit()
+        try:
+            r = get_redis()
+            await r.delete(f"notif:unread:{user.id}")
+        except Exception:
+            pass
+
+        return {
+            "status": "ok",
+            "deleted_count": deleted_count,
+            "unread_count": 0,
+        }
 
     @staticmethod
     async def get_active_banners(
