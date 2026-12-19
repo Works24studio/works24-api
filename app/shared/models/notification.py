@@ -102,7 +102,7 @@ class SystemAnnouncement(Base):
 
 
 class AnnouncementUserRead(Base):
-    """Tracks which system announcements a user has read or dismissed from the top banner."""
+    """Tracks which system announcements a user has read, dismissed, or cleared."""
 
     __tablename__ = "announcement_user_reads"
     __table_args__ = (
@@ -124,5 +124,8 @@ class AnnouncementUserRead(Base):
     )
     read_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     dismissed_banner_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    cleared_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
